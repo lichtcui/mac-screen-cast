@@ -12,7 +12,7 @@ Stream macOS screen to browser over LAN. Uses ScreenCaptureKit for zero-copy cap
 
 ## Requirements
 
-- **macOS 12.3+** — ScreenCaptureKit availability
+- **macOS 14+ (Sonoma)** — ScreenCaptureKit + `SCScreenshotManager` availability
 - **Screen Recording permission** — required by macOS for screen capture
 
 ## Installation

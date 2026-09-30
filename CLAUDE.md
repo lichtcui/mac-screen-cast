@@ -72,7 +72,10 @@ Uses [videotoolbox-rs](https://crates.io/crates/videotoolbox). Key patterns:
 
 ## Update Checker
 
-Runs on startup in a background thread. Caches the latest GitHub release tag in `/tmp/msc-version-cache` (24h TTL). HTTP request has 10s timeout. Prints update notice to stderr if a newer version exists.
+Runs only when actually starting a stream (after the `--list`/`--help` short-circuit,
+so scripting paths don't spawn it) in a background thread. Caches the latest GitHub
+release tag in `/tmp/msc-version-cache` (24h TTL). HTTP request has 10s timeout. Prints
+update notice to stderr if a newer version exists.
 
 ## Module Architecture
 
@@ -84,6 +87,15 @@ Runs on startup in a background thread. Caches the latest GitHub release tag in 
 | `h264` | `src/h264.rs` | VideoToolbox CompressionSession wrapper, AVCC NAL parsing, SPS/PPS extraction |
 | `webrtc` | `src/webrtc.rs` | PeerConnection setup, FU-A RTP packetization, track management |
 | `update_checker` | `src/update_checker.rs` | Version check against GitHub releases (background thread, 10s timeout, 24h cache) |
+
+## Cross-platform (in progress)
+
+master is **macOS-only**. A `feat/cross-platform-linux` branch (pushed to `origin`, NOT yet
+merged) extracts `ScreenCapture`/`HardwareEncoder` traits and adds Linux PipeWire/VAAPI +
+Windows DXGI/NVENC stubs. Because of that, `Cargo.toml` already declares
+`[target.'cfg(target_os = "linux")'.dependencies]` (pipewire/zbus/x11rb/etc.) but master's
+`src/` has no matching code — those deps are the branch's prerequisite kept in-tree, **not**
+dead code. Design docs: `docs/superpowers/specs/2026-07-10-cross-platform-screen-capture-design.md`.
 
 ## Demo Video (README)
 

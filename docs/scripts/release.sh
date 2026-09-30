@@ -29,7 +29,7 @@ format_time() {
 
 show_help() {
     cat <<'HELP'
-Usage: scripts/release.sh [--dry-run] [--fork <remote>] <version>
+Usage: docs/scripts/release.sh [--dry-run] [--fork <remote>] <version>
 
 Release automation for mac-screen-cast.
 
@@ -42,9 +42,9 @@ Options:
   -h, --help          Show this help
 
 Examples:
-  scripts/release.sh --dry-run v0.2.0           # Validate the full pipeline
-  scripts/release.sh --fork test-fork v0.2.0     # Test on a fork repository
-  scripts/release.sh v0.2.0                      # Real release
+  docs/scripts/release.sh --dry-run v0.2.0           # Validate the full pipeline
+  docs/scripts/release.sh --fork test-fork v0.2.0     # Test on a fork repository
+  docs/scripts/release.sh v0.2.0                      # Real release
 HELP
 }
 
@@ -70,7 +70,7 @@ done
 
 if [[ -z "${VERSION:-}" ]]; then
     echo "Error: version argument required"
-    echo "Usage: scripts/release.sh [--dry-run] [--fork <remote>] <version>"
+    echo "Usage: docs/scripts/release.sh [--dry-run] [--fork <remote>] <version>"
     exit 1
 fi
 
@@ -83,7 +83,7 @@ CARGO_VERSION="${VERSION#v}"
 
 if $FORK_MODE && [[ -z "$FORK_REMOTE" ]]; then
     echo "Error: --fork requires a remote name argument"
-    echo "Usage: scripts/release.sh --fork <remote> <version>"
+    echo "Usage: docs/scripts/release.sh --fork <remote> <version>"
     exit 1
 fi
 
@@ -193,16 +193,16 @@ step_build() {
 }
 
 step_package() {
-    step "Copy binaries to packages/ and ad-hoc sign"
+    step "Copy binaries to docs/packages/ and ad-hoc sign"
     for t in "${TARGETS[@]}"; do
         local src="target/$t/release/mac-screen-cast"
-        local dest="packages/mac-screen-cast-${VERSION}-${t}"
+        local dest="docs/packages/mac-screen-cast-${VERSION}-${t}"
         cp "$src" "$dest"
         chmod +x "$dest"
         codesign --force -s - "$dest"
         ls -lh "$dest"
     done
-    ok "Binaries copied to packages/ and ad-hoc signed"
+    ok "Binaries copied to docs/packages/ and ad-hoc signed"
 }
 
 step_version() {

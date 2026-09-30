@@ -327,8 +327,6 @@ fn run_pipeline(
 }
 
 fn main() {
-    update_checker::check();
-
     let _ = rustls::crypto::CryptoProvider::install_default(
         rustls::crypto::ring::default_provider(),
     );
@@ -339,6 +337,10 @@ fn main() {
     if cli.list {
         print_windows_and_exit(cli.json);
     }
+
+    // Only check for updates when actually streaming — skip the network
+    // check for --list/--help (high-frequency scripting paths).
+    update_checker::check();
 
     // Resolve window ID: CLI arg or interactive picker
     let (wid, window_name) = match cli.window_id {
