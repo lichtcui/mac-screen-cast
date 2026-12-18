@@ -1,4 +1,7 @@
+use bytes::Bytes;
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use mac_screen_cast::h264::AvccNalRanges;
+use mac_screen_cast::webrtc::packetize_nal_bytes_into;
 
 // ── Helpers: generate test NAL data ──
 
@@ -188,6 +191,57 @@ fn bench_pipeline_delta_frame(c: &mut Criterion) {
     });
 }
 
+// ── Optimized zero-copy / contiguous-buffer benchmarks ──
+
+fn bench_packetize_bytes_into_small(c: &mut Criterion) {
+    // Small NAL (≤ MTU) reused through the optimized Bytes API; the output Vec
+    // is cleared/reused across iterations just like the pipeline does.
+    let nal = Bytes::from(nal_units(1, 0x41, 1000).pop().unwrap().0);
+    let mut out = Vec::with_capacity(16);
+
+    c.bench_function("packetize_bytes/small_1KB_reuse_out", |b| {
+        b.iter(|| {
+            out.clear();
+            packetize_nal_bytes_into(black_box(nal.clone()), true, 1200, &mut out);
+            black_box(&out);
+        });
+    });
+}
+
+fn bench_packetize_bytes_into_large_fua(c: &mut Criterion) {
+    // 50 KB NAL → one contiguous allocation split into ~42 FU-A fragments,
+    // with the output packet Vec reused between iterations.
+    let nal = Bytes::from(nal_units(1, 0x65, 50_000).pop().unwrap().0);
+    let mut out = Vec::with_capacity(64);
+
+    c.bench_function("packetize_bytes/fua_50KB_reuse_out", |b| {
+        b.iter(|| {
+            out.clear();
+            packetize_nal_bytes_into(black_box(nal.clone()), true, 1200, &mut out);
+            black_box(&out);
+        });
+    });
+}
+
+fn bench_avcc_ranges_keyframe(c: &mut Criterion) {
+    // Keyframe: SPS + PPS + 5 KB IDR, parsed without allocating NAL Vecs.
+    let sps = avcc_nal(0x67, 30);
+    let pps = avcc_nal(0x68, 10);
+    let idr = avcc_nal(0x65, 5000);
+    let data = [sps.as_slice(), pps.as_slice(), idr.as_slice()].concat();
+
+    c.bench_function("avcc_ranges/keyframe_no_alloc", |b| {
+        b.iter(|| {
+            let mut count = 0usize;
+            for (range, is_last) in AvccNalRanges::new(black_box(&data)) {
+                black_box((range.start, range.end, is_last));
+                count += 1;
+            }
+            black_box(count);
+        });
+    });
+}
+
 // ── Group and run ──
 
 criterion_group!(
@@ -202,5 +256,8 @@ criterion_group!(
     bench_avcc_parse_many_small,
     bench_pipeline_keyframe,
     bench_pipeline_delta_frame,
+    bench_packetize_bytes_into_small,
+    bench_packetize_bytes_into_large_fua,
+    bench_avcc_ranges_keyframe,
 );
 criterion_main!(benches);

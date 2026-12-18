@@ -25,6 +25,8 @@ fn help_shows_usage() {
     assert!(all.contains("-l"));
     assert!(all.contains("--fps"));
     assert!(all.contains("--port"));
+    assert!(all.contains("--ws-port"));
+    assert!(all.contains("--windows"));
     assert!(all.contains("--json"));
     assert!(all.contains("HTTP API"));
 }

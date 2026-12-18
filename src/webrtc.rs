@@ -1,28 +1,28 @@
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use rustrtc::config::MediaCapabilities;
-use rustrtc::media::{MediaKind, MediaSample, VideoFrame, sample_track};
+use rustrtc::media::{
+    MediaKind, MediaSample, SampleStreamSource, VideoFrame, sample_track,
+};
 use rustrtc::{
     IceCandidate, PeerConnection, RtcConfiguration, RtpCodecParameters,
     SdpType, SessionDescription,
 };
 use tokio::runtime::Handle;
 
-use crate::h264::{AvccNalRanges, H264Frame};
+use crate::h264::H264Frame;
 
 const RTP_CLOCK_RATE: u32 = 90000;
 const RTP_MTU: usize = 1200;
-const RTP_BATCH_CAPACITY: usize = 64;
-const SEND_ERROR_THROTTLE: Duration = Duration::from_secs(5);
-
-/// RTP packets for one frame — sent from caller thread to WebRTC Tokio task.
-struct RtpBatch {
-    ts: u32,
-    packets: Vec<(Bytes, bool)>,
-}
+/// Enough headroom for a full keyframe plus several queued frames before
+/// rustrtc's drop-oldest logic starts dropping packets.
+const SAMPLE_QUEUE_CAPACITY: usize = 1024;
+/// Recycle at most this many FU-A staging buffers; avoids unbounded retention
+/// if the RTP task falls behind briefly.
+const FU_A_POOL_CAPACITY: usize = 8;
 
 /// Closes the underlying `PeerConnection` once the last `WebRtcHandle` clone
 /// is dropped. Explicit `close()` still closes it immediately.
@@ -45,8 +45,8 @@ pub struct WebRtcHandle {
     rtp_ts_per_frame: u32,
     rt: Handle,
     close_guard: Arc<CloseGuard>,
-    rtp_tx: tokio::sync::mpsc::Sender<RtpBatch>,
-    rtp_buf: Vec<(Bytes, bool)>,
+    source: SampleStreamSource,
+    fua_pool: BufferPool,
 }
 
 impl Clone for WebRtcHandle {
@@ -58,8 +58,8 @@ impl Clone for WebRtcHandle {
             rtp_ts_per_frame: self.rtp_ts_per_frame,
             rt: self.rt.clone(),
             close_guard: self.close_guard.clone(),
-            rtp_tx: self.rtp_tx.clone(),
-            rtp_buf: Vec::with_capacity(RTP_BATCH_CAPACITY),
+            source: self.source.clone(),
+            fua_pool: self.fua_pool.clone(),
         }
     }
 }
@@ -96,7 +96,7 @@ impl WebRtcHandle {
 
                 let pc = PeerConnection::new(config);
 
-                let (source, track, feedback_rx) = sample_track(MediaKind::Video, 120);
+                let (source, track, feedback_rx) = sample_track(MediaKind::Video, SAMPLE_QUEUE_CAPACITY);
 
                 // Drain the feedback channel to prevent backpressure on the sender side.
                 tokio::spawn(async move {
@@ -139,33 +139,6 @@ impl WebRtcHandle {
             rt: rt.clone(),
         });
 
-        // Channel for RTP batches: caller thread → Tokio WebRTC send task.
-        // Capacity 8 keeps latency bounded while smoothing brief send bursts.
-        let (rtp_tx, mut rtp_rx) = tokio::sync::mpsc::channel::<RtpBatch>(8);
-
-        let source_for_task = sample_source.clone();
-        rt.spawn(async move {
-            let mut last_error_log: Option<Instant> = None;
-            while let Some(batch) = rtp_rx.recv().await {
-                let samples = batch.packets.into_iter().map(|(payload, is_last)| {
-                    MediaSample::Video(VideoFrame {
-                        rtp_timestamp: batch.ts,
-                        data: payload,
-                        is_last_packet: is_last,
-                        ..Default::default()
-                    })
-                });
-                if let Err(e) = source_for_task.send_many(samples).await {
-                    let should_log = last_error_log
-                        .is_none_or(|t| t.elapsed() >= SEND_ERROR_THROTTLE);
-                    if should_log {
-                        eprintln!("\n  WebRTC send error: {}", e);
-                        last_error_log = Some(Instant::now());
-                    }
-                }
-            }
-        });
-
         Ok(WebRtcHandle {
             offer: offer_sdp,
             pc,
@@ -173,8 +146,8 @@ impl WebRtcHandle {
             rtp_ts_per_frame: RTP_CLOCK_RATE / fps.max(1),
             rt,
             close_guard,
-            rtp_tx,
-            rtp_buf: Vec::with_capacity(RTP_BATCH_CAPACITY),
+            source: sample_source,
+            fua_pool: BufferPool::default(),
         })
     }
 
@@ -203,51 +176,19 @@ impl WebRtcHandle {
         self.pc.close();
     }
 
-    /// Packetize and enqueue one encoded frame for WebRTC delivery.
+    /// Packetize and hand one encoded frame directly to rustrtc.
+    ///
+    /// The payload iterator is consumed by `send_many` in one call on the
+    /// pipeline thread, avoiding the per-frame channel handoff and temporary
+    /// packet vector. Large NAL units reuse pooled FU-A staging buffers.
     pub fn send_frame(&mut self, frame: H264Frame) -> Result<(), String> {
-        self.rtp_buf.clear();
-
-        let H264Frame {
-            data,
-            is_keyframe,
-            sps,
-            pps,
-        } = frame;
-
-        if is_keyframe {
-            if let Some(sps) = sps {
-                packetize_nal_bytes_into(sps, false, RTP_MTU, &mut self.rtp_buf);
-            }
-            if let Some(pps) = pps {
-                packetize_nal_bytes_into(pps, false, RTP_MTU, &mut self.rtp_buf);
-            }
-        }
-
-        for (range, is_last) in AvccNalRanges::new(&data) {
-            let nal = data.slice(range);
-            if is_keyframe {
-                if let Some(7 | 8) = nal.first().map(|b| b & 0x1f) {
-                    continue;
-                }
-            }
-            packetize_nal_bytes_into(nal, is_last, RTP_MTU, &mut self.rtp_buf);
-        }
-
         let ts = self
             .rtp_timestamp
             .fetch_add(self.rtp_ts_per_frame, Ordering::Relaxed);
-
-        // Move the packet list into the channel and start the next frame with
-        // a pre-sized reusable buffer (avoid per-NAL temporary allocations).
-        let packets = std::mem::replace(
-            &mut self.rtp_buf,
-            Vec::with_capacity(RTP_BATCH_CAPACITY),
-        );
-        let batch = RtpBatch { ts, packets };
-
-        self.rtp_tx
-            .blocking_send(batch)
-            .map_err(|e| format!("RTP channel closed: {}", e))
+        let samples = FrameSamples::new(frame, ts, &self.fua_pool);
+        self.rt
+            .block_on(self.source.send_many(samples))
+            .map_err(|e| format!("WebRTC send error: {}", e))
     }
 }
 
@@ -255,6 +196,235 @@ impl WebRtcHandle {
 // threads (main pipeline + HTTP server). The Send assertion catches any
 // future field additions that might break thread safety.
 static_assertions::assert_impl_all!(WebRtcHandle: Send);
+
+/// Pool of reusable Vec buffers backing FU-A fragments. rustrtc copies each
+/// payload into its own `RtpPacket`, so once the `MediaSample` is consumed the
+/// staging buffer can return here and be reused by a later frame.
+#[derive(Clone, Default)]
+struct BufferPool {
+    free: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl BufferPool {
+    fn take(&self, capacity: usize) -> PooledBuffer {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        let mut buf = free.pop().unwrap_or_default();
+        drop(free);
+        buf.clear();
+        if buf.capacity() < capacity {
+            buf.reserve(capacity);
+        }
+        PooledBuffer {
+            buf,
+            pool: self.free.clone(),
+        }
+    }
+}
+
+struct PooledBuffer {
+    buf: Vec<u8>,
+    pool: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl AsRef<[u8]> for PooledBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl Drop for PooledBuffer {
+    fn drop(&mut self) {
+        self.buf.clear();
+        if self.buf.capacity() == 0 {
+            return;
+        }
+        let mut free = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if free.len() < FU_A_POOL_CAPACITY {
+            free.push(std::mem::take(&mut self.buf));
+        }
+    }
+}
+
+/// Lazily yields FU-A fragments from one contiguous pooled buffer.
+struct FragmentState {
+    buf: Bytes,
+    pos: usize,
+    remaining: usize,
+    max_chunk: usize,
+    is_last_nal: bool,
+}
+
+impl FragmentState {
+    fn new(data: &[u8], is_last_nal: bool, mtu: usize, pool: &BufferPool) -> Self {
+        debug_assert!(data.len() > mtu);
+        let max_chunk = mtu - 2;
+        let payload_len = data.len() - 1;
+        let num_fragments = payload_len.div_ceil(max_chunk);
+        let mut pooled = pool.take(2 * num_fragments + payload_len);
+        {
+            let buf = &mut pooled.buf;
+            let nal_header = data[0];
+            let fu_indicator = 0x1c | (nal_header & 0x60);
+            let nal_type = nal_header & 0x1f;
+            let mut offset = 1;
+            while offset < data.len() {
+                let chunk_end = (offset + max_chunk).min(data.len());
+                let is_first = offset == 1;
+                let is_last_fragment = chunk_end >= data.len();
+                let fu_header = (if is_first { 0x80 } else { 0 })
+                    | (if is_last_fragment { 0x40 } else { 0 })
+                    | nal_type;
+                buf.push(fu_indicator);
+                buf.push(fu_header);
+                buf.extend_from_slice(&data[offset..chunk_end]);
+                offset = chunk_end;
+            }
+        }
+        Self {
+            buf: Bytes::from_owner(pooled),
+            pos: 0,
+            remaining: payload_len,
+            max_chunk,
+            is_last_nal,
+        }
+    }
+
+    fn next_packet(&mut self) -> Option<(Bytes, bool)> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let chunk_len = self.remaining.min(self.max_chunk);
+        let total = 2 + chunk_len;
+        let is_last_fragment = self.remaining <= self.max_chunk;
+        let packet = self.buf.slice(self.pos..self.pos + total);
+        self.pos += total;
+        self.remaining -= chunk_len;
+        Some((packet, is_last_fragment && self.is_last_nal))
+    }
+}
+
+fn media_sample(payload: Bytes, is_last: bool, ts: u32) -> MediaSample {
+    MediaSample::Video(VideoFrame {
+        rtp_timestamp: ts,
+        data: payload,
+        is_last_packet: is_last,
+        ..Default::default()
+    })
+}
+
+fn next_avcc_range(
+    data: &[u8],
+    pos: &mut usize,
+) -> Option<(std::ops::Range<usize>, bool)> {
+    if data.len().saturating_sub(*pos) < 4 {
+        return None;
+    }
+    let nal_size = u32::from_be_bytes([
+        data[*pos],
+        data[*pos + 1],
+        data[*pos + 2],
+        data[*pos + 3],
+    ]) as usize;
+    let start = *pos + 4;
+    let Some(end) = start.checked_add(nal_size) else {
+        *pos = data.len();
+        return None;
+    };
+    if nal_size == 0 || end > data.len() {
+        *pos = data.len();
+        return None;
+    }
+    let is_last = end >= data.len();
+    *pos = end;
+    Some((start..end, is_last))
+}
+
+/// Iterator of `MediaSample`s for one encoded frame. It walks the AVCC data
+/// lazily and slices the original `Bytes` (or a pooled FU-A buffer) directly
+/// into rustrtc, eliminating the intermediate packet vector.
+struct FrameSamples<'a> {
+    ts: u32,
+    data: Bytes,
+    is_keyframe: bool,
+    sps: Option<Bytes>,
+    pps: Option<Bytes>,
+    pos: usize,
+    pool: &'a BufferPool,
+    pending_frag: Option<FragmentState>,
+}
+
+impl<'a> FrameSamples<'a> {
+    fn new(frame: H264Frame, ts: u32, pool: &'a BufferPool) -> Self {
+        let H264Frame {
+            data,
+            is_keyframe,
+            sps,
+            pps,
+        } = frame;
+        Self {
+            ts,
+            data,
+            is_keyframe,
+            sps,
+            pps,
+            pos: 0,
+            pool,
+            pending_frag: None,
+        }
+    }
+
+    fn next_nal(&mut self) -> Option<(Bytes, bool)> {
+        if let Some(sps) = self.sps.take() {
+            if !sps.is_empty() {
+                return Some((sps, false));
+            }
+        }
+        if let Some(pps) = self.pps.take() {
+            if !pps.is_empty() {
+                return Some((pps, false));
+            }
+        }
+        loop {
+            let (range, is_last) = next_avcc_range(&self.data, &mut self.pos)?;
+            if self.is_keyframe {
+                if let Some(7 | 8) = self.data.get(range.start).map(|b| b & 0x1f) {
+                    continue;
+                }
+            }
+            return Some((self.data.slice(range), is_last));
+        }
+    }
+}
+
+impl Iterator for FrameSamples<'_> {
+    type Item = MediaSample;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let ts = self.ts;
+        loop {
+            if let Some(frag) = self.pending_frag.as_mut() {
+                if let Some((payload, is_last)) = frag.next_packet() {
+                    return Some(media_sample(payload, is_last, ts));
+                }
+                self.pending_frag = None;
+            }
+
+            let (nal, is_last) = self.next_nal()?;
+            if nal.is_empty() {
+                continue;
+            }
+            if nal.len() <= RTP_MTU {
+                return Some(media_sample(nal, is_last, ts));
+            }
+
+            let mut frag = FragmentState::new(&nal, is_last, RTP_MTU, self.pool);
+            if let Some((payload, last)) = frag.next_packet() {
+                self.pending_frag = Some(frag);
+                return Some(media_sample(payload, last, ts));
+            }
+        }
+    }
+}
 
 /// Packetize a NAL unit into RTP payloads, sharing slices of the input
 /// `Bytes` when possible, and append them to `out`.
@@ -580,5 +750,99 @@ mod tests {
         assert_eq!(packets[1].0[1] & 0x80, 0);
         assert_ne!(packets[1].0[1] & 0x40, 0); // end
         assert!(packets[1].1); // is_last propagated
+    }
+
+    fn avcc_nal(nal_type: u8, payload: &[u8]) -> Vec<u8> {
+        let len = (1 + payload.len()) as u32;
+        let mut out = len.to_be_bytes().to_vec();
+        out.push(nal_type);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn sample_parts(samples: Vec<MediaSample>) -> Vec<(Bytes, bool, u32)> {
+        samples
+            .into_iter()
+            .map(|sample| match sample {
+                MediaSample::Video(frame) => (frame.data, frame.is_last_packet, frame.rtp_timestamp),
+                MediaSample::Audio(_) => panic!("unexpected audio sample"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn frame_samples_match_packetizer_and_preserve_zero_copy() {
+        let sps = Bytes::from_static(&[0x67, 0x42, 0xC0, 0x1F]);
+        let pps = Bytes::from_static(&[0x68, 0xCE, 0x38, 0x80]);
+        let mut data = Vec::new();
+        data.extend_from_slice(&avcc_nal(0x67, &[0xAA; 8]));
+        data.extend_from_slice(&avcc_nal(0x68, &[0xBB; 4]));
+        let idr_payload = vec![0xCC; 3000];
+        data.extend_from_slice(&avcc_nal(0x65, &idr_payload));
+        let data = Bytes::from(data);
+        let sps_ptr = sps.as_ptr();
+
+        let frame = H264Frame {
+            data: data.clone(),
+            is_keyframe: true,
+            sps: Some(sps.clone()),
+            pps: Some(pps.clone()),
+        };
+        let pool = BufferPool::default();
+        let actual = sample_parts(FrameSamples::new(frame, 1234, &pool).collect());
+
+        let mut expected = Vec::new();
+        let idr = avcc_nal(0x65, &idr_payload);
+        let idr_slice = data.slice(data.len() - idr.len() + 4..data.len());
+        expected.extend(packetize_nal_bytes(sps, false, RTP_MTU));
+        expected.extend(packetize_nal_bytes(pps, false, RTP_MTU));
+        expected.extend(packetize_nal_bytes(idr_slice, true, RTP_MTU));
+
+        assert_eq!(actual.len(), expected.len());
+        for (i, ((payload, is_last, ts), (exp_payload, exp_last))) in
+            actual.iter().zip(expected.iter()).enumerate()
+        {
+            assert_eq!(&payload[..], &exp_payload[..], "packet {i}");
+            assert_eq!(is_last, exp_last, "packet {i}");
+            assert_eq!(*ts, 1234);
+        }
+        // SPS still points at the original Bytes allocation (zero-copy).
+        assert_eq!(actual[0].0.as_ptr(), sps_ptr);
+
+        // Fragmented IDR packets share one contiguous pooled allocation.
+        let frag_start = 2;
+        let base = actual[frag_start].0.as_ptr() as usize;
+        assert_eq!(actual[frag_start + 1].0.as_ptr() as usize, base + 1200);
+    }
+
+    #[test]
+    fn fua_pool_reuses_buffers() {
+        let pool = BufferPool::default();
+        let mut pooled = pool.take(4096);
+        let ptr = pooled.buf.as_ptr();
+        pooled.buf.extend_from_slice(&[1, 2, 3]);
+        drop(pooled);
+
+        let reused = pool.take(2);
+        assert_eq!(reused.buf.as_ptr(), ptr);
+        assert!(reused.buf.is_empty());
+        assert!(reused.buf.capacity() >= 4096);
+    }
+
+    #[test]
+    fn fua_pool_retention_is_bounded() {
+        let pool = BufferPool::default();
+        let buffers: Vec<_> = (0..(FU_A_POOL_CAPACITY * 2))
+            .map(|_| {
+                let mut buf = pool.take(64);
+                buf.buf.resize(64, 0xAB);
+                buf
+            })
+            .collect();
+        drop(buffers);
+        assert_eq!(
+            pool.free.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            FU_A_POOL_CAPACITY
+        );
     }
 }

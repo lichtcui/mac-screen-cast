@@ -66,13 +66,14 @@ fn escape_html(s: &str) -> String {
     out
 }
 
-/// WebRTC video page with real-time latency display.
+/// WebRTC/WebCodecs video page with real-time latency display.
 ///
-/// Template uses `{{TITLE}}` and `{{FPS}}` placeholders,
+/// Template uses `{{TITLE}}`, `{{FPS}}` and `{{WS_PORT}}` placeholders,
 /// defined in `docs/resources/player.html`.
-pub fn html(fps: u32, title: &str) -> String {
+pub fn html(fps: u32, title: &str, ws_port: u16) -> String {
     include_str!("../docs/resources/player.html")
         .replace("{{FPS}}", &fps.to_string())
+        .replace("{{WS_PORT}}", &ws_port.to_string())
         .replace("{{TITLE}}", &escape_html(title))
 }
 
@@ -239,7 +240,7 @@ pub fn spawn_http_server(state: Arc<SharedState>) -> Result<HttpServer, String> 
     print_qr(&url);
 
     // Static page content: render/escape once instead of on every GET /.
-    let page = html(state.info.fps, &state.info.window_name).into_bytes();
+    let page = html(state.info.fps, &state.info.window_name, state.info.ws_port).into_bytes();
     let html_header = header_html();
     let sdp_header = header_sdp();
     let json_header = header_json();
@@ -302,6 +303,15 @@ pub fn spawn_http_server(state: Arc<SharedState>) -> Result<HttpServer, String> 
                 Response::from_data(format!("{}", ms).into_bytes())
                     .with_header(text_header.clone())
             }
+            "/ready" => {
+                if state.ready.load(Ordering::Acquire) {
+                    Response::from_data(Vec::from("ok")).with_header(text_header.clone())
+                } else {
+                    Response::from_data(Vec::from("not ready"))
+                        .with_status_code(503)
+                        .with_header(text_header.clone())
+                }
+            }
             _ => Response::from_data(Vec::from("{\"error\":\"not found\"}"))
                 .with_status_code(404)
                 .with_header(json_header.clone()),
@@ -318,7 +328,7 @@ mod tests {
 
     #[test]
     fn html_contains_video_tag() {
-        let page = html(30, "test");
+        let page = html(30, "test", 8081);
         assert!(page.contains("<video"));
         assert!(page.contains("/offer"));
         assert!(page.contains("/latency"));
@@ -327,7 +337,7 @@ mod tests {
 
     #[test]
     fn html_works_without_stun() {
-        let page = html(30, "test");
+        let page = html(30, "test", 8081);
         assert!(page.contains("<video"));
         assert!(page.contains("/offer"));
         assert!(page.contains("/latency"));
@@ -337,20 +347,27 @@ mod tests {
 
     #[test]
     fn html_uses_title() {
-        let page = html(30, "Ghostty - 👻");
+        let page = html(30, "Ghostty - 👻", 8081);
         assert!(page.contains("<title>Ghostty - 👻</title>"));
     }
 
     #[test]
     fn html_shows_fps() {
-        let page = html(60, "test");
+        let page = html(60, "test", 8081);
         assert!(page.contains("60fps"));
         assert!(!page.contains("{{FPS}}"));
     }
 
     #[test]
+    fn html_renders_ws_port() {
+        let page = html(30, "test", 9091);
+        assert!(page.contains("var wsPort=9091;"));
+        assert!(!page.contains("{{WS_PORT}}"));
+    }
+
+    #[test]
     fn html_escapes_title() {
-        let page = html(30, "<script>alert('x') & \"y\"</script>");
+        let page = html(30, "<script>alert('x') & \"y\"</script>", 8081);
         assert!(!page.contains("<script>alert"));
         assert!(page.contains("&lt;script&gt;"));
         assert!(page.contains("&amp;"));
@@ -360,8 +377,14 @@ mod tests {
 
     #[test]
     fn html_title_is_not_used_as_fps_placeholder() {
-        let page = html(30, "{{FPS}}");
+        let page = html(30, "{{FPS}}", 8081);
         assert!(page.contains("<title>{{FPS}}</title>"));
+    }
+
+    #[test]
+    fn html_title_is_not_used_as_ws_port_placeholder() {
+        let page = html(30, "{{WS_PORT}}", 8081);
+        assert!(page.contains("<title>{{WS_PORT}}</title>"));
     }
 
     #[test]

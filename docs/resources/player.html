@@ -7,7 +7,7 @@
 <style>
 *{margin:0;background:#000}
 body{display:flex;min-height:100vh;min-height:100dvh;align-items:center;justify-content:center}
-video{width:100%;max-height:100vh;max-height:100dvh}
+video,canvas{width:100%;max-height:100vh;max-height:100dvh;display:none}
 #b{position:fixed;bottom:0;left:0;right:0;display:flex;gap:12px;padding:3px 10px;background:rgba(0,0,0,.5);color:#aaa;font:11px/1.3 monospace;z-index:99;user-select:none}
 .g{color:#4a4}
 .r{color:#c44}
@@ -15,30 +15,161 @@ video{width:100%;max-height:100vh;max-height:100dvh}
 </head>
 <body>
 <video id=v autoplay muted playsinline></video>
+<canvas id=c></canvas>
 <div id=b><span id=st class=r>{{FPS}}fps connecting</span></div>
 <script>
-	var v=document.getElementById('v'),st=document.getElementById('st'),pc;
-	fetch('/offer').then(r=>r.text()).then(async o=>{
-	pc=new RTCPeerConnection();
-	pc.ontrack=e=>{v.srcObject=e.streams[0];v.play().catch(()=>{});v.onloadedmetadata=()=>st.className='g'};
-	pc.oniceconnectionstatechange=()=>{var s=pc.iceConnectionState;st.textContent='{{FPS}}fps '+s;if(s==='failed')console.log('ICE failed')};
-	pc.onicecandidateerror=e=>console.warn('ICE candidate error:',e.errorText||'timeout',e.url||'');
-	setInterval(async()=>{
-	  try{
-	    var lat=await(await fetch('/latency')).text();
-	    st.textContent='{{FPS}}fps | '+lat+'ms'
-	  }catch(e){}
+(function(){
+	var v=document.getElementById('v'), cvs=document.getElementById('c'), st=document.getElementById('st');
+	var fps={{FPS}};
+	var wsPort={{WS_PORT}};
+	var transport='connecting', latency='';
+	function updateStatus(){
+		st.textContent=fps+'fps '+transport+(latency!==''?' | '+latency+'ms':'');
+		st.className=(transport==='connecting'||transport.indexOf('error')===0)?'r':'g';
+	}
+	setInterval(async function(){
+		try{
+			var r=await fetch('/latency');
+			if(r.ok){ latency=await r.text(); updateStatus(); }
+		}catch(e){}
 	},1000);
-	var candidates=[];
-	pc.onicecandidate=e=>{if(e.candidate)candidates.push({candidate:e.candidate.candidate,sdpMid:e.candidate.sdpMid,sdpMLineIndex:e.candidate.sdpMLineIndex})};
-	pc.addTransceiver('video',{direction:'recvonly'});
-	await pc.setRemoteDescription({type:'offer',sdp:o});
-	var a=await pc.createAnswer();
-	await pc.setLocalDescription(a);
-	await new Promise(r=>{if(pc.iceGatheringState==='complete')r();else pc.onicegatheringstatechange=ev=>{if(pc.iceGatheringState==='complete')r()}});
-	var msg={sdp:a.sdp,candidates:candidates};
-	fetch('/signal',{method:'POST',body:JSON.stringify(msg)})
-	}).catch(e=>{st.textContent='error: '+e.message;st.className='r'})
-	</script>
+	updateStatus();
+
+	var webRtcStarted=false;
+	function startWebRtc(){
+		if(webRtcStarted) return;
+		webRtcStarted=true;
+		transport='WebRTC connecting'; updateStatus();
+		fetch('/offer').then(function(r){ if(!r.ok) throw new Error('offer '+r.status); return r.text(); }).then(async function(o){
+			var pc=new RTCPeerConnection();
+			pc.ontrack=function(e){
+				v.srcObject=e.streams[0];
+				cvs.style.display='none';
+				v.style.display='block';
+				v.play().catch(function(){});
+				v.onloadedmetadata=function(){ transport='WebRTC'; updateStatus(); };
+			};
+			pc.oniceconnectionstatechange=function(){
+				var s=pc.iceConnectionState;
+				transport=(s==='connected'||s==='completed')?'WebRTC':('WebRTC '+s);
+				updateStatus();
+			};
+			pc.onicecandidateerror=function(e){ console.warn('ICE candidate error:', e.errorText||'timeout', e.url||''); };
+			var candidates=[];
+			pc.onicecandidate=function(e){
+				if(e.candidate) candidates.push({candidate:e.candidate.candidate,sdpMid:e.candidate.sdpMid,sdpMLineIndex:e.candidate.sdpMLineIndex});
+			};
+			pc.addTransceiver('video',{direction:'recvonly'});
+			await pc.setRemoteDescription({type:'offer',sdp:o});
+			var a=await pc.createAnswer();
+			await pc.setLocalDescription(a);
+			await new Promise(function(r){
+				if(pc.iceGatheringState==='complete') r();
+				else pc.onicegatheringstatechange=function(){ if(pc.iceGatheringState==='complete') r(); };
+			});
+			var msg={sdp:a.sdp,candidates:candidates};
+			var sr=await fetch('/signal',{method:'POST',body:JSON.stringify(msg)});
+			if(!sr.ok) throw new Error('signal '+sr.status);
+		}).catch(function(e){
+			transport='error: '+e.message; updateStatus();
+		});
+	}
+
+	function supportsWebCodecs(){
+		return wsPort>0 && window.isSecureContext && ('VideoDecoder' in window) && ('WebSocket' in window);
+	}
+
+	function startWebCodecs(){
+		return new Promise(function(resolve,reject){
+			var ws, decoder=null, configuredKey='', settled=false, failed=false, timeout, ctx=null;
+			function cleanup(){
+				if(timeout) clearTimeout(timeout);
+				try{ if(decoder && decoder.state!=='closed') decoder.close(); }catch(e){}
+				try{ if(ws) ws.close(); }catch(e){}
+			}
+			function fail(err){
+				if(failed) return;
+				failed=true;
+				cleanup();
+				if(!settled){ settled=true; reject(err); }
+				else {
+					console.warn('WebCodecs runtime error:', err);
+					transport='error: codec'; updateStatus();
+					setTimeout(startWebRtc, 100);
+				}
+			}
+			timeout=setTimeout(function(){ fail(new Error('WebCodecs timeout')); },5000);
+			var wsUrl=(location.protocol==='https:'?'wss://':'ws://')+location.hostname+':'+wsPort;
+			try{ ws=new WebSocket(wsUrl); }catch(e){ fail(e); return; }
+			ws.binaryType='arraybuffer';
+			ws.onopen=function(){ transport='WebCodecs connecting'; updateStatus(); };
+			ws.onerror=function(){ fail(new Error('WebSocket error')); };
+			ws.onclose=function(){ if(!failed) fail(new Error('WebSocket closed')); };
+			ws.onmessage=function(ev){
+				if(failed) return;
+				if(!(ev.data instanceof ArrayBuffer)) return;
+				var buf=ev.data, view=new DataView(buf), u8=new Uint8Array(buf);
+				if(u8.length<1) return;
+				var type=view.getUint8(0);
+				if(type===1){
+					if(u8.length<20) return;
+					var width=view.getUint32(1), height=view.getUint32(5);
+					var profile=[u8[13],u8[14],u8[15]];
+					var avccLen=view.getUint32(16);
+					if(20+avccLen>u8.length) return;
+					var avcc=u8.subarray(20,20+avccLen);
+					function hex(x){ return (x<16?'0':'')+x.toString(16); }
+					var codec='avc1.'+hex(profile[0])+hex(profile[1])+hex(profile[2]);
+					var key=codec+':';
+					for(var i=0;i<avcc.length;i++) key+=avcc[i].toString(16)+',';
+					if(!decoder){
+						cvs.width=width; cvs.height=height;
+						decoder=new VideoDecoder({
+							output:function(frame){
+								if(!ctx){
+									cvs.width=frame.displayWidth||width;
+									cvs.height=frame.displayHeight||height;
+									ctx=cvs.getContext('2d',{alpha:false,desynchronized:true});
+								}
+								if(ctx) ctx.drawImage(frame,0,0,cvs.width,cvs.height);
+								frame.close();
+								if(!settled){
+									settled=true;
+									if(timeout) clearTimeout(timeout);
+									v.style.display='none'; cvs.style.display='block';
+									transport='WebCodecs'; updateStatus();
+									resolve();
+								}
+							},
+							error:function(e){ fail(e); }
+						});
+					}
+					if(configuredKey!==key){
+						decoder.configure({codec:codec, description:avcc.slice(), optimizeForLatency:true, hardwareAcceleration:'prefer-hardware'});
+						configuredKey=key;
+					}
+				} else if(type===2 && decoder && configuredKey){
+					if(u8.length<14) return;
+					var flags=view.getUint8(1), ts=Number(view.getBigUint64(2));
+					var len=view.getUint32(10);
+					if(14+len>u8.length) return;
+					try{
+						decoder.decode(new EncodedVideoChunk({type:(flags&1)?'key':'delta', timestamp:ts, data:u8.subarray(14,14+len)}));
+					}catch(e){ fail(e); }
+				}
+			};
+		});
+	}
+
+	if(supportsWebCodecs()){
+		startWebCodecs().catch(function(e){
+			console.warn('WebCodecs fallback:', e);
+			startWebRtc();
+		});
+	} else {
+		startWebRtc();
+	}
+})();
+</script>
 </body>
 </html>

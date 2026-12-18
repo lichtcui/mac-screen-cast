@@ -1,7 +1,9 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use mac_screen_cast::webrtc;
+
+use crate::codec::CodecHub;
 
 /// Immutable stream configuration shared with the HTTP thread.
 #[derive(Clone)]
@@ -10,21 +12,24 @@ pub(crate) struct StreamInfo {
     pub out_w: u32,
     pub out_h: u32,
     pub port: u16,
+    pub ws_port: u16,
     pub window_name: String,
 }
 
 /// Shared runtime state between the capture/encode pipeline, HTTP server,
-/// and Ctrl+C handler.
+/// WebCodecs server, and Ctrl+C handler.
 pub(crate) struct SharedState {
     pub info: StreamInfo,
     pub stop: AtomicBool,
     pub ctrlc_count: AtomicBool,
     pub frame_count: AtomicU64,
     pub latest_latency: AtomicU64,
+    pub ready: AtomicBool,
     pub wr_handle: RwLock<Option<webrtc::WebRtcHandle>>,
     pub wr_version: AtomicU64,
     pub wr_connected: AtomicBool,
     pub webrtc_rt: tokio::runtime::Runtime,
+    pub codec: Arc<CodecHub>,
 }
 
 impl SharedState {
@@ -36,16 +41,19 @@ impl SharedState {
             .enable_all()
             .build()
             .expect("Failed to create Tokio runtime for WebRTC");
+        let codec = Arc::new(CodecHub::new(info.fps, info.out_w, info.out_h));
         Self {
             info,
             stop: AtomicBool::new(false),
             ctrlc_count: AtomicBool::new(false),
             frame_count: AtomicU64::new(0),
             latest_latency: AtomicU64::new(0),
+            ready: AtomicBool::new(false),
             wr_handle: RwLock::new(None),
             wr_version: AtomicU64::new(0),
             wr_connected: AtomicBool::new(false),
             webrtc_rt,
+            codec,
         }
     }
 
