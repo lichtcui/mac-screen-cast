@@ -4,7 +4,7 @@
 [![Downloads](https://img.shields.io/crates/d/mac-screen-cast)](https://crates.io/crates/mac-screen-cast)
 [![License](https://img.shields.io/crates/l/mac-screen-cast)](LICENSE)
 
-Stream macOS screen to browser over LAN. Uses ScreenCaptureKit for zero-copy capture, VideoToolbox for hardware H.264 encoding, and WebRTC for low-latency delivery.
+Stream macOS screen to browser over LAN. Polling-based ScreenCaptureKit capture, VideoToolbox hardware H.264 encoding, low-allocation FU-A packetization, and lazily initialized WebRTC delivery.
 
 ## Demo
 
@@ -68,9 +68,9 @@ mac-screen-cast
 
 Press **Ctrl+C** to stop streaming. A second Ctrl+C forces an immediate exit if the first doesn't respond.
 
-After selecting a window, open the printed URL (e.g. `http://192.168.1.100:8080`) in any browser on the same network.
+After selecting a window, open the printed URL (e.g. `http://192.168.1.100:8080`) in any browser on the same network. Reloading the page automatically recreates the WebRTC session, so refreshing or retrying after a failed offer works without restarting the broadcaster.
 
-> No TURN server is configured, so streams only work within the local network.
+> No TURN server is configured, so streams only work within the local network. The HTTP server has no authentication — use it only on trusted LANs.
 
 ### Options
 
@@ -109,12 +109,28 @@ mac-screen-cast -w 12345 --port 9090
 ## How it works
 
 ```
-ScreenCaptureKit → CVPixelBuffer → IOSurface
-    → VideoToolbox (H.264 encode) → FU-A RTP packets
-    → rustrtc (WebRTC) → Browser
+ScreenCaptureKit (SCScreenshotManager polling) → CMSampleBuffer → IOSurface
+    → VideoToolbox (H.264 encode, AVCC) → Bytes-backed NAL slicing
+    → FU-A RTP packets (RFC 6184) → rustrtc (WebRTC) → Browser
 ```
 
-ScreenCaptureKit delivers GPU-resident `CVPixelBuffer`s directly, avoiding a CPU readback. The `IOSurface` is passed zero-copy to VideoToolbox for hardware encoding. Encoded H.264 NAL units are packetized into RTP (FU-A fragmentation per RFC 6184) and sent over WebRTC via [rustrtc](https://github.com/restsend/rustrtc).
+- **Capture:** `SCScreenshotManager` polls the selected window on a dedicated thread with drift-compensated frame timing. This path avoids the blank-buffer issue that `SCStream` can hit for certain macOS 26 native-app windows.
+- **Encode:** The GPU-resident `IOSurface` is passed zero-copy to VideoToolbox. Encoded AVCC frame data and SPS/PPS parameter sets are stored in `bytes::Bytes`.
+- **Packetize:** Small NAL units are sliced and sent zero-copy; large NAL units are FU-A fragmented into one contiguous allocation and sliced per RTP packet. Packetization appends into a reusable per-handle buffer to avoid per-NAL temporary allocations.
+- **Deliver:** `PeerConnection` is created lazily on the first `GET /offer`, so startup has no ICE-gathering delay. A page reload closes the previous connection and creates a fresh offer automatically. Ctrl+C stops capture, encoder, and the HTTP server cleanly via `tiny_http::Server::unblock()`.
+
+Encoded H.264 is sent over WebRTC via [rustrtc](https://github.com/restsend/rustrtc).
+
+## HTTP API
+
+The local server listens on `0.0.0.0:<port>` (default `8080`):
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/` | GET | HTML player page (title and FPS rendered once at startup) |
+| `/offer` | GET | SDP offer (`text/plain`), creating or refreshing the WebRTC session |
+| `/signal` | POST | WebRTC answer + ICE candidates (`{"status":"ok"}`) |
+| `/latency` | GET | Current capture-to-send latency in milliseconds |
 
 ## Performance
 
@@ -127,13 +143,15 @@ Measured at 1280×772 @ 30fps with VideoToolbox hardware encoding on Apple Silic
 | Memory | ~22 MB RSS |
 | Frame rate | Stable 30 fps |
 
-The pipeline is entirely GPU-accelerated: ScreenCaptureKit delivers GPU-resident buffers, VideoToolbox encodes on the media engine, and the CPU is only used for RTP packetization (~1ms per frame). Total end-to-end latency (server → browser display) on LAN is typically 30–60ms.
+The pipeline is mostly GPU-accelerated: ScreenCaptureKit delivers GPU-resident buffers, VideoToolbox encodes on the media engine, and the CPU handles RTP packetization (typically ~1ms per frame). Total end-to-end latency (server → browser display) on LAN is typically 30–60ms.
 
 ## Dependencies
 
 - [rustrtc](https://github.com/restsend/rustrtc) — pure Rust WebRTC
 - [screencapturekit-rs](https://github.com/doom-fish/screencapturekit-rs) — ScreenCaptureKit bindings
 - [videotoolbox-rs](https://github.com/doom-fish/videotoolbox-rs) — VideoToolbox bindings
+- [bytes](https://crates.io/crates/bytes) — zero-copy AVCC/RTP payload slices
+- [tiny_http](https://crates.io/crates/tiny_http) — local HTTP server for the player and signaling
 
 ## License
 

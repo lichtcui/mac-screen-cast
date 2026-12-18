@@ -1,15 +1,11 @@
-//! mac-screen-cast — internal library crate for benchmark access.
+//! mac-screen-cast — library modules shared by the binary and benchmarks.
 //!
-//! The primary entrypoint is `src/main.rs` (binary).
-//! This library module exists only to expose key functions for
-//! `cargo bench` integration tests. No external API guarantees.
+//! The primary entrypoint is `src/main.rs` (binary). Keeping the H.264
+//! parsing/packetization modules here lets the binary and criterion
+//! benchmarks compile and test them once.
 
-// Most types/functions are only used by the binary crate (main.rs).
-// For the lib crate (bench harness), suppress dead-code warnings.
-#![allow(dead_code)]
-
-mod h264;
-mod webrtc;
+pub mod h264;
+pub mod webrtc;
 
 pub use h264::avcc_nal_units;
 pub use webrtc::packetize_nal;

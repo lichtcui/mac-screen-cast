@@ -81,11 +81,13 @@ update notice to stderr if a newer version exists.
 
 | Module | File | Responsibility |
 |--------|------|----------------|
-| `main` | `src/main.rs` | CLI arg parsing (clap), shared state wiring, pipeline orchestration |
+| `main` | `src/main.rs` | CLI arg parsing (clap), capture setup, pipeline orchestration |
+| `state` | `src/state.rs` | Shared runtime state (atomics, WebRTC handle, 2-worker Tokio runtime), lazy WebRTC install (bumps version on failure too) |
+| `lib` | `src/lib.rs` | Exposes `h264`/`webrtc` modules to both binary and benchmarks (single compile/test) |
 | `capture` | `src/capture.rs` | SCScreenshotManager polling wrapper (filter, config, timing, error throttle) |
-| `server` | `src/server.rs` | HTML player page (`docs/resources/player.html`), window listing via Swift, local IP detection |
-| `h264` | `src/h264.rs` | VideoToolbox CompressionSession wrapper, AVCC NAL parsing, SPS/PPS extraction |
-| `webrtc` | `src/webrtc.rs` | PeerConnection setup, FU-A RTP packetization, track management |
+| `server` | `src/server.rs` | Cached HTML player page (`docs/resources/player.html`), window listing via Swift, local IP detection, `HttpServer::stop()` via `tiny_http::Server::unblock()` |
+| `h264` | `src/h264.rs` | VideoToolbox CompressionSession wrapper, `Bytes`-backed AVCC frame data, range-based NAL parsing, SPS/PPS extraction |
+| `webrtc` | `src/webrtc.rs` | `PeerConnection` lifecycle, zero-copy/FU-A RTP packetization (`packetize_nal_bytes_into`), track management |
 | `update_checker` | `src/update_checker.rs` | Version check against GitHub releases (background thread, 10s timeout, 24h cache) |
 
 ## Cross-platform (in progress)
@@ -123,4 +125,6 @@ A split-screen animated WebP (`docs/demo.webp`) shows the CLI + browser stream w
 - **Double-tap Ctrl+C force-exit**: second Ctrl+C calls `std::process::exit(1)` — useful if the first Ctrl+C doesn't shut down cleanly (e.g. WebRTC hang)
 - **`rw_read`/`rw_write` helpers**: `r.read().unwrap_or_else(|e| e.into_inner())` used throughout for poisoned RwLock recovery
 - **Polling-based capture**: `SCScreenshotManager` instead of `SCStream` — necessary for macOS 26 native-app windows (Ghostty, Clash Verge). Performance impact is negligible for ≤60fps.
-- **WebRTC offer refresh**: page reload triggers a new `PeerConnection`; the old one is closed via `Tokio::block_on` from the HTTP server thread (not inside a Tokio runtime, so this is safe)
+- **WebRTC lazy init + offer refresh**: `GET /offer` creates the first `PeerConnection` on demand; a page reload (after a prior `/signal`) closes the old one via `Handle::enter()` from the HTTP server thread and creates a fresh one. This means no startup ICE-gathering delay and automatic retry if init fails. If `install_webrtc()` fails it clears `wr_handle` and bumps `wr_version`, so the pipeline drops any cached closed handle.
+- **RTP packetization allocation path**: `send_frame` calls `packetize_nal_bytes_into` into a reusable `rtp_buf`. Small NAL units append zero-copy `Bytes` slices; large NAL units are packed into one contiguous FU-A buffer and sliced per packet. `packetize_nal_bytes` is a thin allocating wrapper kept for API/tests.
+- **HTTP shutdown**: `server::spawn_http_server` returns `HttpServer`; `HttpServer::stop()` calls `tiny_http::Server::unblock()` and joins the thread instead of waiting for a polling timeout.

@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 
+use bytes::Bytes;
 use videotoolbox::compression::{CompressionSession, EncodedFrame, ProfileLevel};
 use videotoolbox::session::Codec;
 
@@ -9,18 +10,17 @@ use videotoolbox::session::Codec;
 /// (as opposed to Annex B's start code `0x00000001`). This is the native
 /// output format of VideoToolbox on macOS.
 ///
-/// Note: `H264Frame` is **moved** through the pipeline (capture → encode →
-/// send), never cloned. If a Clone impl is ever needed, add `#[derive(Clone)]`
-/// back — all fields implicitly support Clone.
+/// Frame data and parameter sets use `Bytes` so downstream packetization can
+/// slice them zero-copy instead of reallocating each NAL unit.
 pub struct H264Frame {
     /// Compressed frame data: AVCC-format bytes
-    pub data: Vec<u8>,
+    pub data: Bytes,
     /// `true` if this is an IDR (key) frame
     pub is_keyframe: bool,
     /// Sequence parameter set (present on keyframes only)
-    pub sps: Option<Vec<u8>>,
+    pub sps: Option<Bytes>,
     /// Picture parameter set (present on keyframes only)
-    pub pps: Option<Vec<u8>>,
+    pub pps: Option<Bytes>,
 }
 
 pub struct VtEncoder {
@@ -108,7 +108,7 @@ impl VtEncoder {
         };
 
         Ok(H264Frame {
-            data: encoded.data,
+            data: Bytes::from(encoded.data),
             is_keyframe,
             sps: params.sps,
             pps: params.pps,
@@ -119,8 +119,8 @@ impl VtEncoder {
 /// SPS (Sequence Parameter Set) and PPS (Picture Parameter Set) extracted
 /// from a VideoToolbox keyframe's format description.
 struct ParamSets {
-    sps: Option<Vec<u8>>,
-    pps: Option<Vec<u8>>,
+    sps: Option<Bytes>,
+    pps: Option<Bytes>,
 }
 
 fn extract_sps_pps(encoded: &EncodedFrame) -> ParamSets {
@@ -161,7 +161,9 @@ fn extract_sps_pps(encoded: &EncodedFrame) -> ParamSets {
         ) == 0
             && !sps_ptr.is_null()
         {
-            sps = Some(std::slice::from_raw_parts(sps_ptr, sps_size).to_vec());
+            sps = Some(Bytes::copy_from_slice(std::slice::from_raw_parts(
+                sps_ptr, sps_size,
+            )));
         }
 
         if param_count > 1 {
@@ -178,7 +180,9 @@ fn extract_sps_pps(encoded: &EncodedFrame) -> ParamSets {
             ) == 0
                 && !pps_ptr.is_null()
             {
-                pps = Some(std::slice::from_raw_parts(pps_ptr, pps_size).to_vec());
+                pps = Some(Bytes::copy_from_slice(std::slice::from_raw_parts(
+                    pps_ptr, pps_size,
+                )));
             }
         }
 
@@ -207,27 +211,53 @@ fn scan_for_idr(data: &[u8]) -> bool {
     false
 }
 
-/// Parse AVCC-format data into NAL units (4-byte length prefix per NAL).
+/// Iterator over AVCC-format data, yielding `(nal_range, is_last_nal)` without
+/// copying each NAL unit. Stops at the first malformed length prefix.
+pub struct AvccNalRanges<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> AvccNalRanges<'a> {
+    pub fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+}
+
+impl<'a> Iterator for AvccNalRanges<'a> {
+    type Item = (std::ops::Range<usize>, bool);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos + 4 > self.data.len() {
+            return None;
+        }
+        let nal_size = u32::from_be_bytes([
+            self.data[self.pos],
+            self.data[self.pos + 1],
+            self.data[self.pos + 2],
+            self.data[self.pos + 3],
+        ]) as usize;
+        let start = self.pos + 4;
+        let Some(end) = start.checked_add(nal_size) else {
+            self.pos = self.data.len();
+            return None;
+        };
+        if nal_size == 0 || end > self.data.len() {
+            self.pos = self.data.len();
+            return None;
+        }
+        let is_last = end >= self.data.len();
+        self.pos = end;
+        Some((start..end, is_last))
+    }
+}
+
+/// Parse AVCC-format data into owned NAL units (4-byte length prefix per NAL).
 /// Returns `Vec` of `(nal_unit_data, is_last)` pairs.
 pub fn avcc_nal_units(data: &[u8]) -> Vec<(Vec<u8>, bool)> {
-    let mut units = Vec::new();
-    let mut pos = 0;
-    while pos + 4 <= data.len() {
-        let nal_size = u32::from_be_bytes([
-            data[pos],
-            data[pos + 1],
-            data[pos + 2],
-            data[pos + 3],
-        ]) as usize;
-        pos += 4;
-        if nal_size == 0 || pos + nal_size > data.len() {
-            break;
-        }
-        let is_last = pos + nal_size >= data.len();
-        units.push((data[pos..pos + nal_size].to_vec(), is_last));
-        pos += nal_size;
-    }
-    units
+    AvccNalRanges::new(data)
+        .map(|(range, is_last)| (data[range].to_vec(), is_last))
+        .collect()
 }
 
 #[cfg(test)]

@@ -1,9 +1,11 @@
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+
 use tiny_http::{Header, Response};
+
+use crate::state::{rw_read, rw_write, SharedState};
 
 /// A visible window.
 #[derive(Debug, serde::Serialize)]
@@ -49,14 +51,29 @@ pub fn list_windows_json() -> String {
     serde_json::to_string(&list_windows()).unwrap_or_else(|_| "[]".into())
 }
 
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// WebRTC video page with real-time latency display.
 ///
 /// Template uses `{{TITLE}}` and `{{FPS}}` placeholders,
 /// defined in `docs/resources/player.html`.
 pub fn html(fps: u32, title: &str) -> String {
     include_str!("../docs/resources/player.html")
-        .replace("{{TITLE}}", title)
         .replace("{{FPS}}", &fps.to_string())
+        .replace("{{TITLE}}", &escape_html(title))
 }
 
 /// Get local IP address of the default route interface.
@@ -114,16 +131,6 @@ pub fn get_ip() -> String {
     String::from("127.0.0.1")
 }
 
-// ── RwLock helpers (recover from poisoned locks) ──
-
-pub(crate) fn rw_read<'a, T>(rw: &'a RwLock<T>) -> std::sync::RwLockReadGuard<'a, T> {
-    rw.read().unwrap_or_else(|e| e.into_inner())
-}
-
-pub(crate) fn rw_write<'a, T>(rw: &'a RwLock<T>) -> std::sync::RwLockWriteGuard<'a, T> {
-    rw.write().unwrap_or_else(|e| e.into_inner())
-}
-
 // ── Content-Type header helpers (hardcoded strings, parse cannot fail) ──
 
 fn header_html() -> Header {
@@ -150,145 +157,159 @@ fn header_text() -> Header {
         .expect("valid Content-Type: text/plain")
 }
 
+fn print_qr(url: &str) {
+    let Ok(qr) = qrcode::QrCode::new(url) else {
+        return;
+    };
+    let w = qr.width();
+    let mut out = String::new();
+    let mut y = 0usize;
+    out.push_str("  \n");
+    while y < w {
+        out.push_str("  ");
+        for x in 0..w {
+            let top = qr[(x, y)] != qrcode::Color::Light;
+            let bot = y + 1 < w && qr[(x, y + 1)] != qrcode::Color::Light;
+            out.push(match (top, bot) {
+                (true, true) => '\u{2588}',
+                (true, false) => '\u{2580}',
+                (false, true) => '\u{2584}',
+                (false, false) => ' ',
+            });
+        }
+        out.push_str("  \n");
+        y += 2;
+    }
+    out.push_str("  \n");
+    eprintln!("{}", out);
+}
+
+fn handle_signal(state: &SharedState, body: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(sdp) = v["sdp"].as_str() else {
+        return false;
+    };
+    let wr = rw_read(&state.wr_handle).clone();
+    let Some(wr) = wr else {
+        return false;
+    };
+    if wr.set_answer(sdp.to_string()).is_err() {
+        return false;
+    }
+    if let Some(cands) = v["candidates"].as_array() {
+        for c in cands {
+            let cs = c["candidate"].as_str().unwrap_or("");
+            if !cs.is_empty() {
+                let _ = wr.add_candidate(cs);
+            }
+        }
+    }
+    state.wr_connected.store(true, Ordering::Relaxed);
+    eprintln!("\n  Signal exchange complete");
+    true
+}
+
 // ── HTTP server thread ──
 
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_http_server(
-    port: u16,
-    fps: u32,
-    out_w: u32,
-    out_h: u32,
-    window_name: &str,
-    wr_handle: Arc<RwLock<Option<crate::webrtc::WebRtcHandle>>>,
-    wr_version: Arc<AtomicU64>,
-    wr_connected: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    latest_latency: Arc<AtomicU64>,
-    webrtc_rt: Arc<tokio::runtime::Runtime>,
-) -> thread::JoinHandle<()> {
+/// Handle to the HTTP server thread.
+///
+/// `stop()` unblocks `recv()` via tiny_http's `unblock()` and joins the thread,
+/// so shutdown does not wait for a polling timeout.
+pub struct HttpServer {
+    server: Arc<tiny_http::Server>,
+    thread: thread::JoinHandle<()>,
+}
+
+impl HttpServer {
+    pub fn stop(self) {
+        self.server.unblock();
+        let _ = self.thread.join();
+    }
+}
+
+pub fn spawn_http_server(state: Arc<SharedState>) -> Result<HttpServer, String> {
+    let port = state.info.port;
+    let server = tiny_http::Server::http(format!("0.0.0.0:{}", port))
+        .map_err(|e| format!("Port {} in use: {}", port, e))?;
     let ip = get_ip();
-    let wn = window_name.to_string();
+    let url = format!("http://{}:{}", ip, port);
+    eprintln!("\n  WebRTC stream \u{2192}  {}", url);
+    print_qr(&url);
 
-    eprintln!("  Initializing WebRTC...");
+    // Static page content: render/escape once instead of on every GET /.
+    let page = html(state.info.fps, &state.info.window_name).into_bytes();
+    let html_header = header_html();
+    let sdp_header = header_sdp();
+    let json_header = header_json();
+    let text_header = header_text();
 
-    thread::spawn(move || {
-        let server = match tiny_http::Server::http(format!("0.0.0.0:{}", port)) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("Port {} in use: {}", port, e);
-                return;
-            }
+    let server = Arc::new(server);
+    let server_thread = server.clone();
+    let thread = thread::spawn(move || loop {
+        if state.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut req = match server_thread.recv() {
+            Ok(req) => req,
+            Err(_) => break,
         };
-        eprintln!("\n  WebRTC stream \u{2192}  http://{}:{}", ip, port);
+        let path = req.url().split('?').next().unwrap_or("/");
 
-        if let Ok(qr) = qrcode::QrCode::new(format!("http://{}:{}", ip, port)) {
-            let w = qr.width();
-            let mut out = String::new();
-            let mut y = 0usize;
-            out.push_str("  \n");
-            while y < w {
-                out.push_str("  ");
-                for x in 0..w {
-                    let top = qr[(x, y)] != qrcode::Color::Light;
-                    let bot = y + 1 < w && qr[(x, y + 1)] != qrcode::Color::Light;
-                    out.push(match (top, bot) {
-                        (true, true) => '\u{2588}',
-                        (true, false) => '\u{2580}',
-                        (false, true) => '\u{2584}',
-                        (false, false) => ' ',
-                    });
+        let resp = match path {
+            "/" => Response::from_data(page.clone()).with_header(html_header.clone()),
+            "/offer" => {
+                let was_connected = state.wr_connected.swap(false, Ordering::Relaxed);
+                let missing = rw_read(&state.wr_handle).is_none();
+                if was_connected || missing {
+                    let old = rw_write(&state.wr_handle).take();
+                    if let Some(old) = old {
+                        old.close();
+                    }
+                    match state.install_webrtc() {
+                        Ok(()) if was_connected => {
+                            eprintln!("\n  WebRTC offer recreated for refresh")
+                        }
+                        Ok(()) => eprintln!("\n  WebRTC offer ready"),
+                        Err(e) => eprintln!("\n  WebRTC init failed: {}", e),
+                    }
                 }
-                out.push_str("  \n");
-                y += 2;
+                match rw_read(&state.wr_handle).as_ref() {
+                    Some(wr) => {
+                        Response::from_data(wr.offer.clone().into_bytes()).with_header(sdp_header.clone())
+                    }
+                    None => Response::from_data(Vec::from("{\"error\":\"not ready\"}"))
+                        .with_status_code(503)
+                        .with_header(json_header.clone()),
+                }
             }
-            out.push_str("  \n");
-            eprintln!("{}", out);
-        }
-
-
-
-        loop {
-            if stop.load(Ordering::Relaxed) {
-                break;
+            "/signal" => {
+                let mut body = String::new();
+                let ok = req.as_reader().read_to_string(&mut body).is_ok()
+                    && handle_signal(&state, &body);
+                let (status, body) = if ok {
+                    (200, "{\"status\":\"ok\"}")
+                } else {
+                    (500, "{\"error\":\"signal failed\"}")
+                };
+                Response::from_data(body.as_bytes().to_vec())
+                    .with_status_code(status)
+                    .with_header(json_header.clone())
             }
-            let mut req = match server.recv_timeout(Duration::from_millis(500)) {
-                Ok(Some(r)) => r,
-                _ => continue,
-            };
-            let url = req.url();
-            let path = url.split('?').next().unwrap_or("/");
+            "/latency" => {
+                let ms = state.latest_latency.load(Ordering::Relaxed);
+                Response::from_data(format!("{}", ms).into_bytes())
+                    .with_header(text_header.clone())
+            }
+            _ => Response::from_data(Vec::from("{\"error\":\"not found\"}"))
+                .with_status_code(404)
+                .with_header(json_header.clone()),
+        };
+        req.respond(resp).ok();
+    });
 
-            let resp = match path {
-                "/" => Response::from_data(html(fps, &wn).into_bytes())
-                    .with_header(header_html()),
-                "/offer" => {
-                    let was_connected = wr_connected.swap(false, Ordering::Relaxed);
-                    if was_connected {
-                        let old = rw_read(&wr_handle).clone();
-                        if let Some(ref wr) = old {
-                            wr.close();
-                        }
-                        if let Ok(new_handle) =
-                            crate::webrtc::WebRtcHandle::new(webrtc_rt.handle().clone(), fps, out_w, out_h)
-                        {
-                            *rw_write(&wr_handle) = Some(new_handle);
-                            wr_version.fetch_add(1, Ordering::Release);
-                            eprintln!("\n  WebRTC offer recreated for refresh");
-                        } else {
-                            eprintln!("\n  WebRTC recreate failed");
-                        }
-                    }
-                    match rw_read(&wr_handle).as_ref() {
-                        Some(wr) => Response::from_data(wr.offer.clone().into_bytes())
-                            .with_header(header_sdp()),
-                        None => Response::from_data(Vec::from("not ready")).with_status_code(503),
-                    }
-                }
-                "/signal" => {
-                    let mut ok = false;
-                    let mut body = String::new();
-                    if req.as_reader().read_to_string(&mut body).is_ok() {
-                        if let Some(ref wr) = *rw_read(&wr_handle) {
-                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
-                                if let Some(sdp) = v["sdp"].as_str() {
-                                    if wr.set_answer(sdp.to_string()).is_ok() {
-                                        if let Some(cands) = v["candidates"].as_array() {
-                                            for c in cands {
-                                                let cs = c["candidate"].as_str().unwrap_or("");
-                                                if !cs.is_empty() {
-                                                    let _ = wr.add_candidate(cs);
-                                                }
-                                            }
-                                        }
-                                        wr_connected.store(true, Ordering::Relaxed);
-                                        eprintln!("\n  Signal exchange complete");
-                                        ok = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let (status, body) = if ok {
-                        (200, "{\"status\":\"ok\"}")
-                    } else {
-                        (500, "{\"error\":\"signal failed\"}")
-                    };
-                    Response::from_data(Vec::from(body))
-                        .with_status_code(status)
-                        .with_header(header_json())
-                }
-                "/latency" => {
-                    let ms = latest_latency.load(Ordering::Relaxed);
-                    Response::from_data(format!("{}", ms).into_bytes())
-                        .with_header(header_text())
-                }
-                _ => Response::from_data(Vec::from("{\"error\":\"not found\"}"))
-                    .with_status_code(404)
-                    .with_header(header_json()),
-            };
-            req.respond(resp).ok();
-        }
-    })
+    Ok(HttpServer { server, thread })
 }
 
 #[cfg(test)]
@@ -325,6 +346,22 @@ mod tests {
         let page = html(60, "test");
         assert!(page.contains("60fps"));
         assert!(!page.contains("{{FPS}}"));
+    }
+
+    #[test]
+    fn html_escapes_title() {
+        let page = html(30, "<script>alert('x') & \"y\"</script>");
+        assert!(!page.contains("<script>alert"));
+        assert!(page.contains("&lt;script&gt;"));
+        assert!(page.contains("&amp;"));
+        assert!(page.contains("&#39;"));
+        assert!(page.contains("&quot;"));
+    }
+
+    #[test]
+    fn html_title_is_not_used_as_fps_placeholder() {
+        let page = html(30, "{{FPS}}");
+        assert!(page.contains("<title>{{FPS}}</title>"));
     }
 
     #[test]
