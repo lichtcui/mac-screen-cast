@@ -32,13 +32,12 @@ Uses [rustrtc](https://github.com/restsend/rustrtc). Key patterns:
 ## Screen Capture
 
 Uses [screencapturekit-rs](https://github.com/doom-fish/screencapturekit-rs). Key patterns:
-- **Polling-based** via `SCScreenshotManager::capture_sample_buffer()` (not `SCStream`)
-  — workaround for macOS 26 native-app windows that return blank buffers from SCStream
+- **Persistent `SCStream` first, polling fallback**: creates an `SCStream` and validates the first frames (500ms probe timeout, 3 consecutive blank/invalid frames). If the stream starts cleanly and delivers a usable frame, it stays on the persistent `SCStream` path. If it fails/returns blank frames/no frames (macOS 26 native-app windows like Ghostty/Notes), it stops the stream and falls back to `SCScreenshotManager::capture_sample_buffer()` polling.
 - Filter: `SCContentFilter::create().with_window(window).build()`
-- Config: `SCStreamConfiguration::default()` with builder-style setters
-- Handler: closure `FnMut(CMSampleBuffer, SCStreamOutputType) + Send + 'static` on a dedicated thread
+- Config: `SCStreamConfiguration::new()` with width/height, BGRA, no cursor, and `with_fps(fps)`
+- Handler: `FnMut(CMSampleBuffer, SCStreamOutputType) + Send + 'static` wrapped in `Arc<Mutex<_>>` (needed because `SCStream` callbacks require `Send + Sync`)
+- Blank probe drops invalid frames until a valid frame confirms the stream; fallback polling uses drift-compensated `spin_sleep` scheduling
 - Zero-copy: `sample.image_buffer() → .io_surface()` → `CompressionSession::encode(&iosurface, ...)`
-- Frame-rate control: `spin_sleep` with drift-compensated scheduling
 - Error logging throttled to once per 5s to prevent log floods
 - Init: `unsafe { screencapturekit::ffi::sc_initialize_core_graphics() }` (required before `start_capture()`)
 - Swift rpath configured in `.cargo/config.toml` AND `build.rs` (`@rpath /usr/lib/swift`) — the `build.rs` copy is the fallback when installing from crates.io (which does NOT carry project-level `.cargo/config`)
@@ -84,7 +83,7 @@ update notice to stderr if a newer version exists.
 | `main` | `src/main.rs` | CLI arg parsing (clap), capture setup, pipeline orchestration |
 | `state` | `src/state.rs` | Shared runtime state (atomics, WebRTC handle, 2-worker Tokio runtime), lazy WebRTC install (bumps version on failure too) |
 | `lib` | `src/lib.rs` | Exposes `h264`/`webrtc` modules to both binary and benchmarks (single compile/test) |
-| `capture` | `src/capture.rs` | SCScreenshotManager polling wrapper (filter, config, timing, error throttle) |
+| `capture` | `src/capture.rs` | Persistent `SCStream` capture with early blank/frame probe + `SCScreenshotManager` polling fallback |
 | `server` | `src/server.rs` | Cached HTML player page (`docs/resources/player.html`), window listing via Swift, local IP detection, `HttpServer::stop()` via `tiny_http::Server::unblock()` |
 | `h264` | `src/h264.rs` | VideoToolbox CompressionSession wrapper, `Bytes`-backed AVCC frame data, range-based NAL parsing, SPS/PPS extraction |
 | `webrtc` | `src/webrtc.rs` | `PeerConnection` lifecycle, zero-copy/FU-A RTP packetization (`packetize_nal_bytes_into`), track management |
@@ -124,7 +123,7 @@ A split-screen animated WebP (`docs/demo.webp`) shows the CLI + browser stream w
 
 - **Double-tap Ctrl+C force-exit**: second Ctrl+C calls `std::process::exit(1)` — useful if the first Ctrl+C doesn't shut down cleanly (e.g. WebRTC hang)
 - **`rw_read`/`rw_write` helpers**: `r.read().unwrap_or_else(|e| e.into_inner())` used throughout for poisoned RwLock recovery
-- **Polling-based capture**: `SCScreenshotManager` instead of `SCStream` — necessary for macOS 26 native-app windows (Ghostty, Clash Verge). Performance impact is negligible for ≤60fps.
+- **Capture mode probe**: `SCStream` is preferred for lower overhead, but macOS 26's `desktopIndependentWindow` can return nil/blank pixel buffers or no frames for native-app windows (Ghostty, Clash Verge). The capture supervisor probes the initial frames and, on failure/blank/timeout, stops the stream and falls back to `SCScreenshotManager` polling. Chrome windows stayed on the persistent `SCStream` path in manual testing.
 - **WebRTC lazy init + offer refresh**: `GET /offer` creates the first `PeerConnection` on demand; a page reload (after a prior `/signal`) closes the old one via `Handle::enter()` from the HTTP server thread and creates a fresh one. This means no startup ICE-gathering delay and automatic retry if init fails. If `install_webrtc()` fails it clears `wr_handle` and bumps `wr_version`, so the pipeline drops any cached closed handle.
 - **RTP packetization allocation path**: `send_frame` calls `packetize_nal_bytes_into` into a reusable `rtp_buf`. Small NAL units append zero-copy `Bytes` slices; large NAL units are packed into one contiguous FU-A buffer and sliced per packet. `packetize_nal_bytes` is a thin allocating wrapper kept for API/tests.
 - **HTTP shutdown**: `server::spawn_http_server` returns `HttpServer`; `HttpServer::stop()` calls `tiny_http::Server::unblock()` and joins the thread instead of waiting for a polling timeout.

@@ -4,7 +4,7 @@
 [![Downloads](https://img.shields.io/crates/d/mac-screen-cast)](https://crates.io/crates/mac-screen-cast)
 [![License](https://img.shields.io/crates/l/mac-screen-cast)](LICENSE)
 
-Stream macOS screen to browser over LAN. Polling-based ScreenCaptureKit capture, VideoToolbox hardware H.264 encoding, low-allocation FU-A packetization, and lazily initialized WebRTC delivery.
+Stream macOS screen to browser over LAN. Persistent ScreenCaptureKit `SCStream` capture with automatic `SCScreenshotManager` fallback, VideoToolbox hardware H.264 encoding, low-allocation FU-A packetization, and lazily initialized WebRTC delivery.
 
 ## Demo
 
@@ -109,12 +109,13 @@ mac-screen-cast -w 12345 --port 9090
 ## How it works
 
 ```
-ScreenCaptureKit (SCScreenshotManager polling) → CMSampleBuffer → IOSurface
+ScreenCaptureKit (persistent SCStream, or SCScreenshotManager polling fallback)
+    → CMSampleBuffer → IOSurface
     → VideoToolbox (H.264 encode, AVCC) → Bytes-backed NAL slicing
     → FU-A RTP packets (RFC 6184) → rustrtc (WebRTC) → Browser
 ```
 
-- **Capture:** `SCScreenshotManager` polls the selected window on a dedicated thread with drift-compensated frame timing. This path avoids the blank-buffer issue that `SCStream` can hit for certain macOS 26 native-app windows.
+- **Capture:** Starts with a persistent `SCStream` for lower overhead, probing the first frames for validity. If the stream fails, returns blank/nil pixel buffers, or produces no usable frame within 500ms, capture stops the stream and falls back to drift-compensated `SCScreenshotManager` polling. This keeps the fast path on supported windows while preserving macOS 26 native-app compatibility (e.g. Ghostty, Clash Verge).
 - **Encode:** The GPU-resident `IOSurface` is passed zero-copy to VideoToolbox. Encoded AVCC frame data and SPS/PPS parameter sets are stored in `bytes::Bytes`.
 - **Packetize:** Small NAL units are sliced and sent zero-copy; large NAL units are FU-A fragmented into one contiguous allocation and sliced per RTP packet. Packetization appends into a reusable per-handle buffer to avoid per-NAL temporary allocations.
 - **Deliver:** `PeerConnection` is created lazily on the first `GET /offer`, so startup has no ICE-gathering delay. A page reload closes the previous connection and creates a fresh offer automatically. Ctrl+C stops capture, encoder, and the HTTP server cleanly via `tiny_http::Server::unblock()`.
