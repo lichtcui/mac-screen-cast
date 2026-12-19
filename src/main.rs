@@ -424,7 +424,10 @@ fn init_capture(wid: u32, max_w: u32) -> AppResult<CaptureSetup> {
         (nw, nh)
     };
 
-    let filter = SCContentFilter::create().with_window(window).build();
+    let filter = SCContentFilter::create()
+        .with_window(window)
+        .build()
+        .map_err(|e| format!("ScreenCaptureKit filter error: {e}"))?;
 
     Ok(CaptureSetup {
         out_w: ow & !1,
@@ -510,7 +513,7 @@ fn spawn_encoder_thread(
         while !state.is_stopped() {
             match raw_rx.recv_timeout(encoder_timeout) {
                 Ok(raw) => {
-                    if let Some(pb) = raw.sample.image_buffer() {
+                    if let Some(pb) = raw.sample.pixel_buffer() {
                         if let Some(surface) = pb.io_surface() {
                             match encoder.encode(&surface, raw.seq, fps as i32) {
                                 Ok(frame) => {

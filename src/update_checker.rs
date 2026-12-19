@@ -56,21 +56,25 @@ pub fn check() {
 
         // Fetch latest release with a 10s timeout so a hang doesn't block shutdown
         let url = format!("https://api.github.com/repos/{}/releases/latest", REPO);
-        let result = ureq::get(&url)
-            .set("User-Agent", "mac-screen-cast")
-            .timeout(HTTP_TIMEOUT)
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(HTTP_TIMEOUT))
+            .build();
+        let agent: ureq::Agent = config.into();
+        let result = agent
+            .get(&url)
+            .header("User-Agent", "mac-screen-cast")
             .call();
 
         let tag = match result {
-            Ok(resp) => {
-                let body: String = resp.into_string().unwrap_or_default();
+            Ok(mut resp) => {
+                let body: String = resp.body_mut().read_to_string().unwrap_or_default();
                 let body: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
                 match body["tag_name"].as_str() {
                     Some(t) => t.to_string(),
                     None => return, // unexpected response shape
                 }
             }
-            Err(ureq::Error::Status(code, _)) if code == 404 || code == 403 => {
+            Err(ureq::Error::StatusCode(code)) if code == 404 || code == 403 => {
                 return; // repo not found or rate limited — not actionable
             }
             Err(_) => {

@@ -3,6 +3,7 @@ use std::fmt;
 
 use bytes::Bytes;
 use videotoolbox::compression::{CompressionSession, EncodedFrame, ProfileLevel};
+use videotoolbox::ffi::CMTime;
 use videotoolbox::session::Codec;
 
 /// Errors from VideoToolbox encoder setup or frame encoding.
@@ -127,7 +128,7 @@ impl VtEncoder {
     ) -> Result<H264Frame, EncodeError> {
         let encoded = self
             .session
-            .encode(surface, (frame_num as i64, fps))
+            .encode(surface, CMTime::new(frame_num as i64, fps))
             .map_err(|e| EncodeError::Encode(e.to_string()))?;
 
         let is_keyframe = (encoded.info_flags & 1) != 0;

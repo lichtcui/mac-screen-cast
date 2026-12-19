@@ -78,7 +78,7 @@ impl ProbeState {
 /// blank (nil surface, missing image buffer, or all RGB channels zero). Stride
 /// padding bytes are ignored.
 fn sample_is_blank(sample: &CMSampleBuffer) -> bool {
-    let Some(pixel_buffer) = sample.image_buffer() else {
+    let Some(pixel_buffer) = sample.pixel_buffer() else {
         return true;
     };
     let Some(surface) = pixel_buffer.io_surface() else {
@@ -87,12 +87,20 @@ fn sample_is_blank(sample: &CMSampleBuffer) -> bool {
     let Ok(guard) = surface.lock_read_only() else {
         return true;
     };
-    surface_bytes_are_blank(
-        guard.as_slice(),
-        guard.width(),
-        guard.height(),
-        guard.bytes_per_row(),
-    )
+    let Some(bytes) = locked_surface_bytes(&guard) else {
+        return true;
+    };
+    surface_bytes_are_blank(bytes, guard.width(), guard.height(), guard.bytes_per_row())
+}
+
+#[allow(unsafe_code)]
+fn locked_surface_bytes<'a>(
+    guard: &'a apple_cf::iosurface::IOSurfaceLockGuard<'_>,
+) -> Option<&'a [u8]> {
+    // SAFETY: `guard` keeps the surface read-only locked for the duration of
+    // the borrow, the allocation cannot be remapped while locked, and the
+    // returned slice does not outlive `guard`.
+    unsafe { guard.as_slice() }
 }
 
 fn surface_bytes_are_blank(
@@ -191,8 +199,15 @@ fn run_capture_supervisor<H>(
     let probe_cb = Arc::clone(&probe);
     let handler_cb = Arc::clone(&handler);
 
-    let mut stream = SCStream::new(&filter, &config);
-    let Some(_handler_id) = stream.add_output_handler(
+    let mut stream = match SCStream::new(&filter, &config) {
+        Ok(stream) => stream,
+        Err(e) => {
+            eprintln!("  SCStream init failed: {e} — falling back to SCScreenshotManager polling");
+            run_screenshot_polling(&filter, &config, fps, &stop, handler.as_ref());
+            return;
+        }
+    };
+    if let Err(e) = stream.add_output_handler(
         move |sample: CMSampleBuffer, output_type: SCStreamOutputType| match probe_cb.status() {
             PROBE_STATUS_STREAMING => {
                 invoke_handler(&handler_cb, sample, output_type);
@@ -206,14 +221,14 @@ fn run_capture_supervisor<H>(
             _ => {}
         },
         SCStreamOutputType::Screen,
-    ) else {
+    ) {
         eprintln!(
-            "  SCStream output handler registration failed — falling back to SCScreenshotManager polling"
+            "  SCStream output handler registration failed: {e} — falling back to SCScreenshotManager polling"
         );
         drop(stream);
         run_screenshot_polling(&filter, &config, fps, &stop, handler.as_ref());
         return;
-    };
+    }
 
     if let Err(e) = stream.start_capture() {
         eprintln!("  SCStream start failed: {e} — falling back to SCScreenshotManager polling");

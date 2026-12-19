@@ -7,7 +7,8 @@ use bytes::Bytes;
 use rustrtc::config::MediaCapabilities;
 use rustrtc::media::{sample_track, MediaKind, MediaSample, SampleStreamSource, VideoFrame};
 use rustrtc::{
-    IceCandidate, PeerConnection, RtcConfiguration, RtpCodecParameters, SdpType, SessionDescription,
+    IceCandidate, PeerConnection, RtcConfigurationBuilder, RtpCodecParameters, SdpType,
+    SessionDescription,
 };
 use tokio::runtime::Handle;
 
@@ -109,11 +110,9 @@ impl WebRtcHandle {
                         ..Default::default()
                     };
 
-                    let config = RtcConfiguration {
-                        ice_servers: vec![],
-                        media_capabilities: Some(caps),
-                        ..Default::default()
-                    };
+                    let config = RtcConfigurationBuilder::webrtc()
+                        .media_capabilities(caps)
+                        .build();
 
                     let pc = PeerConnection::new(config);
 
