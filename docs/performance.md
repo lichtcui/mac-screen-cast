@@ -1,7 +1,7 @@
 # Performance details
 
 Detailed measurements, benchmarks, and reproduction steps for `mac-screen-cast`.
-Measurements below were taken on Apple Silicon (macOS 26, release build, 1280×772 @ 30 fps target) unless noted.
+Measurements below were taken in December 2026 on Apple Silicon (macOS 26, release build, 1280×772 @ 30 fps target) unless noted.
 
 ## Two delivery paths
 
@@ -47,7 +47,7 @@ Criterion (`cargo bench --bench packetization`, release build, Apple Silicon):
 | 50 KB FU-A NAL (42 fragments) | 7.59 µs (`packetize_nal`) | 3.20 µs (`packetize_nal_bytes_into`, single contiguous buffer + reused output) | **~2.4×** |
 | AVCC keyframe parse (SPS+PPS+IDR) | 256 ns (`avcc_nal_units`, allocating `Vec<Vec<u8>>`) | 19.9 ns (`AvccNalRanges`, zero-allocation ranges) | **~12.9×** |
 
-These are parsing/packetization microbenchmarks, not end-to-end latency. Production `FrameSamples` additionally avoids the intermediate `Vec<(Bytes, bool)>`/mpsc/Tokio sender task and feeds rustrtc directly; the remaining `RtpPacket` payload copy is inside rustrtc. In the release pipeline measurements above, median `/latency` was 10ms without a WebRTC handle; initializing one kept the median at 10ms (mean 10.1ms → 11.7ms) and raised RSS from ~20 MB to ~24 MB. The same-window TLS A/B test kept median `/latency` at 13ms (p95 15ms TLS vs 17ms plain HTTP). A two-window release test (Chrome 61 + Ghostty 2640, the latter on polling fallback) had both `/ready` endpoints return 200: `/latency` medians 5ms and 6ms (p95 14ms), ~3.9%/3.6% CPU and ~19.5 MB RSS per child process, and stopped cleanly in 0.31s. The 2.4–12.9× figures apply to the hot parsing/packetization step only; server-side frame latency is dominated by capture/encode scheduling, so end-to-end gains are primarily from the WebCodecs transport path rather than this CPU saving.
+These are parsing/packetization microbenchmarks, not end-to-end latency. Production `FrameSamples` additionally avoids the intermediate `Vec<(Bytes, bool)>`/mpsc/Tokio sender task and feeds rustrtc directly; the remaining `RtpPacket` payload copy is inside rustrtc. The legacy `packetize_nal` path now shares the FU-A fragment encoder with the optimized paths, so treat its absolute figure as indicative and re-run `cargo bench --bench packetization` when comparing changes. In the release pipeline measurements above, median `/latency` was 10ms without a WebRTC handle; initializing one kept the median at 10ms (mean 10.1ms → 11.7ms) and raised RSS from ~20 MB to ~24 MB. The same-window TLS A/B test kept median `/latency` at 13ms (p95 15ms TLS vs 17ms plain HTTP). A two-window release test (Chrome 61 + Ghostty 2640, the latter on polling fallback) had both `/ready` endpoints return 200: `/latency` medians 5ms and 6ms (p95 14ms), ~3.9%/3.6% CPU and ~19.5 MB RSS per child process, and stopped cleanly in 0.31s. The 2.4–12.9× figures apply to the hot parsing/packetization step only; server-side frame latency is dominated by capture/encode scheduling, so end-to-end gains are primarily from the WebCodecs transport path rather than this CPU saving.
 
 ## How to measure
 

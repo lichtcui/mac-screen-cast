@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use bytes::Bytes;
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use mac_screen_cast::h264::AvccNalRanges;
@@ -104,8 +106,8 @@ fn bench_avcc_parse_single(c: &mut Criterion) {
 
 fn bench_avcc_parse_keyframe(c: &mut Criterion) {
     // Simulate a keyframe: SPS + PPS + IDR slice
-    let sps = avcc_nal(0x67, 30);   // SPS
-    let pps = avcc_nal(0x68, 10);   // PPS
+    let sps = avcc_nal(0x67, 30); // SPS
+    let pps = avcc_nal(0x68, 10); // PPS
     let idr = avcc_nal(0x65, 5000); // IDR slice
     let data = [sps.as_slice(), pps.as_slice(), idr.as_slice()].concat();
 
@@ -138,7 +140,7 @@ fn bench_pipeline_keyframe(c: &mut Criterion) {
     // Simulate send_frame for a keyframe: parse AVCC → skip SPS/PPS → packetize NALs
     let sps = avcc_nal(0x67, 30);
     let pps = avcc_nal(0x68, 10);
-    let idr = avcc_nal(0x65, 50_000);  // 50 KB IDR → ~42 fragments
+    let idr = avcc_nal(0x65, 50_000); // 50 KB IDR → ~42 fragments
     let data = [sps.as_slice(), pps.as_slice(), idr.as_slice()].concat();
 
     c.bench_function("pipeline/keyframe_parse+packetize", |b| {
@@ -175,7 +177,7 @@ fn bench_pipeline_keyframe(c: &mut Criterion) {
 
 fn bench_pipeline_delta_frame(c: &mut Criterion) {
     // Simulate send_frame for a P-frame: parse AVCC → packetize single large NAL
-    let data = avcc_nal(0x41, 10_000);  // 10 KB P-frame NAL → ~9 fragments
+    let data = avcc_nal(0x41, 10_000); // 10 KB P-frame NAL → ~9 fragments
 
     c.bench_function("pipeline/delta_frame_parse+packetize", |b| {
         b.iter(|| {

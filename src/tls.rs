@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -10,7 +11,41 @@ use rustls::pki_types::{
 };
 use rustls::{DigitallySignedStruct, SignatureScheme};
 
-pub(crate) type TlsConfig = Arc<rustls::ServerConfig>;
+pub type TlsConfig = Arc<rustls::ServerConfig>;
+
+/// Errors from loading or configuring TLS material.
+#[derive(Debug)]
+pub enum TlsError {
+    ReadCert { path: String, source: String },
+    ReadKey { path: String, source: String },
+    InvalidCert { path: String, reason: String },
+    InvalidKey { path: String, reason: String },
+    Protocol(String),
+    KeyMismatch(String),
+}
+
+impl fmt::Display for TlsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TlsError::ReadCert { path, source } => {
+                write!(f, "Cannot read TLS certificate {path}: {source}")
+            }
+            TlsError::ReadKey { path, source } => {
+                write!(f, "Cannot read TLS key {path}: {source}")
+            }
+            TlsError::InvalidCert { path, reason } => {
+                write!(f, "Invalid TLS certificate {path}: {reason}")
+            }
+            TlsError::InvalidKey { path, reason } => {
+                write!(f, "Invalid TLS key {path}: {reason}")
+            }
+            TlsError::Protocol(e) => write!(f, "TLS protocol configuration failed: {e}"),
+            TlsError::KeyMismatch(e) => write!(f, "TLS certificate/key mismatch: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for TlsError {}
 
 fn decode_pem_blocks(pem: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut blocks = Vec::new();
@@ -81,36 +116,44 @@ fn parse_private_key(pem: &str) -> Result<PrivateKeyDer<'static>, String> {
 
 /// Load a PEM certificate chain and private key and build a rustls server config
 /// shared by the HTTPS and WSS listeners.
-pub(crate) fn load_server_config(cert_path: &Path, key_path: &Path) -> Result<TlsConfig, String> {
-    let cert_pem = fs::read_to_string(cert_path)
-        .map_err(|e| format!("Cannot read TLS certificate {}: {}", cert_path.display(), e))?;
-    let key_pem = fs::read_to_string(key_path)
-        .map_err(|e| format!("Cannot read TLS key {}: {}", key_path.display(), e))?;
-    let certs = parse_certificates(&cert_pem)
-        .map_err(|e| format!("Invalid TLS certificate {}: {}", cert_path.display(), e))?;
-    let key = parse_private_key(&key_pem)
-        .map_err(|e| format!("Invalid TLS key {}: {}", key_path.display(), e))?;
+pub fn load_server_config(cert_path: &Path, key_path: &Path) -> Result<TlsConfig, TlsError> {
+    let cert_pem = fs::read_to_string(cert_path).map_err(|e| TlsError::ReadCert {
+        path: cert_path.display().to_string(),
+        source: e.to_string(),
+    })?;
+    let key_pem = fs::read_to_string(key_path).map_err(|e| TlsError::ReadKey {
+        path: key_path.display().to_string(),
+        source: e.to_string(),
+    })?;
+    let certs = parse_certificates(&cert_pem).map_err(|reason| TlsError::InvalidCert {
+        path: cert_path.display().to_string(),
+        reason,
+    })?;
+    let key = parse_private_key(&key_pem).map_err(|reason| TlsError::InvalidKey {
+        path: key_path.display().to_string(),
+        reason,
+    })?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS protocol configuration failed: {}", e))?
+        .map_err(|e| TlsError::Protocol(e.to_string()))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
-        .map_err(|e| format!("TLS certificate/key mismatch: {}", e))?;
+        .map_err(|e| TlsError::KeyMismatch(e.to_string()))?;
     Ok(Arc::new(config))
 }
 
 /// Client config that accepts any certificate, used only for the parent
 /// process' loopback `/ready` probe against a child with a local self-signed cert.
-pub(crate) fn insecure_client_config() -> Arc<rustls::ClientConfig> {
+pub fn insecure_client_config() -> Result<Arc<rustls::ClientConfig>, TlsError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .expect("ring provider supports safe default protocol versions")
+        .map_err(|e| TlsError::Protocol(e.to_string()))?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert { provider }))
         .with_no_client_auth();
-    Arc::new(config)
+    Ok(Arc::new(config))
 }
 
 #[derive(Debug)]

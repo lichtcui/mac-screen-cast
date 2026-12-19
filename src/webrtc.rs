@@ -1,19 +1,39 @@
+use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
 use rustrtc::config::MediaCapabilities;
-use rustrtc::media::{
-    MediaKind, MediaSample, SampleStreamSource, VideoFrame, sample_track,
-};
+use rustrtc::media::{sample_track, MediaKind, MediaSample, SampleStreamSource, VideoFrame};
 use rustrtc::{
-    IceCandidate, PeerConnection, RtcConfiguration, RtpCodecParameters,
-    SdpType, SessionDescription,
+    IceCandidate, PeerConnection, RtcConfiguration, RtpCodecParameters, SdpType, SessionDescription,
 };
 use tokio::runtime::Handle;
 
-use crate::h264::H264Frame;
+use crate::h264::{next_avcc_nal_range, H264Frame};
+
+/// Errors from WebRTC session setup or frame delivery.
+#[derive(Debug)]
+pub enum WebRtcError {
+    New(String),
+    Sdp(String),
+    Ice(String),
+    Send(String),
+}
+
+impl fmt::Display for WebRtcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WebRtcError::New(e) => write!(f, "{e}"),
+            WebRtcError::Sdp(e) => write!(f, "{e}"),
+            WebRtcError::Ice(e) => write!(f, "{e}"),
+            WebRtcError::Send(e) => write!(f, "WebRTC send error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for WebRtcError {}
 
 const RTP_CLOCK_RATE: u32 = 90000;
 const RTP_MTU: usize = 1200;
@@ -65,75 +85,82 @@ impl Clone for WebRtcHandle {
 }
 
 impl WebRtcHandle {
-    pub fn new(rt: Handle, fps: u32, width: u32, height: u32) -> Result<Self, String> {
+    pub fn new(rt: Handle, fps: u32, width: u32, height: u32) -> Result<Self, WebRtcError> {
         let level = |pixels: u32| -> &str {
             match pixels {
-                p if p <= 1280 * 720 => "1f", // Level 3.1
+                p if p <= 1280 * 720 => "1f",  // Level 3.1
                 p if p <= 1920 * 1080 => "29", // Level 4.1
                 _ => "32",                     // Level 5.0
             }
         };
         let profile_level_id = format!("42e0{}", level(width * height));
 
-        let (pc, sample_source, offer_sdp) = rt.block_on({
-            async move {
-                let mut h264 = rustrtc::config::VideoCapability::h264();
-                h264.fmtp = Some(format!(
-                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id={}",
-                    profile_level_id,
-                ));
+        let (pc, sample_source, offer_sdp) = rt
+            .block_on({
+                async move {
+                    let mut h264 = rustrtc::config::VideoCapability::h264();
+                    h264.fmtp = Some(format!(
+                        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id={}",
+                        profile_level_id,
+                    ));
 
-                let caps = MediaCapabilities {
-                    video: vec![h264],
-                    ..Default::default()
-                };
+                    let caps = MediaCapabilities {
+                        video: vec![h264],
+                        ..Default::default()
+                    };
 
-                let config = RtcConfiguration {
-                    ice_servers: vec![],
-                    media_capabilities: Some(caps),
-                    ..Default::default()
-                };
+                    let config = RtcConfiguration {
+                        ice_servers: vec![],
+                        media_capabilities: Some(caps),
+                        ..Default::default()
+                    };
 
-                let pc = PeerConnection::new(config);
+                    let pc = PeerConnection::new(config);
 
-                let (source, track, feedback_rx) = sample_track(MediaKind::Video, SAMPLE_QUEUE_CAPACITY);
+                    let (source, track, feedback_rx) =
+                        sample_track(MediaKind::Video, SAMPLE_QUEUE_CAPACITY);
 
-                // Drain the feedback channel to prevent backpressure on the sender side.
-                tokio::spawn(async move {
-                    let mut rx = feedback_rx;
-                    while rx.recv().await.is_some() {}
-                });
+                    // Drain the feedback channel to prevent backpressure on the sender side.
+                    tokio::spawn(async move {
+                        let mut rx = feedback_rx;
+                        while rx.recv().await.is_some() {}
+                    });
 
-                pc.add_track(
-                    track,
-                    RtpCodecParameters {
-                        payload_type: 96,
-                        name: "H264".to_string(),
-                        clock_rate: RTP_CLOCK_RATE,
-                        channels: 0,
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-
-                let offer = pc.create_offer().await.map_err(|e| e.to_string())?;
-                pc.set_local_description(offer)
+                    pc.add_track(
+                        track,
+                        RtpCodecParameters {
+                            payload_type: 96,
+                            name: "H264".to_string(),
+                            clock_rate: RTP_CLOCK_RATE,
+                            channels: 0,
+                        },
+                    )
                     .map_err(|e| e.to_string())?;
 
-                if tokio::time::timeout(Duration::from_secs(3), pc.wait_for_gathering_complete())
+                    let offer = pc.create_offer().await.map_err(|e| e.to_string())?;
+                    pc.set_local_description(offer).map_err(|e| e.to_string())?;
+
+                    if tokio::time::timeout(
+                        Duration::from_secs(3),
+                        pc.wait_for_gathering_complete(),
+                    )
                     .await
                     .is_err()
-                {
-                    eprintln!("  ICE gathering timed out after 3s — offer may lack full candidates");
+                    {
+                        eprintln!(
+                            "  ICE gathering timed out after 3s — offer may lack full candidates"
+                        );
+                    }
+
+                    let offer_sdp = pc
+                        .local_description()
+                        .ok_or("no local desc")?
+                        .to_sdp_string();
+
+                    Ok::<_, String>((pc, source, offer_sdp))
                 }
-
-                let offer_sdp = pc
-                    .local_description()
-                    .ok_or("no local desc")?
-                    .to_sdp_string();
-
-                Ok::<_, String>((pc, source, offer_sdp))
-            }
-        })?;
+            })
+            .map_err(WebRtcError::New)?;
 
         let close_guard = Arc::new(CloseGuard {
             pc: pc.clone(),
@@ -152,23 +179,23 @@ impl WebRtcHandle {
         })
     }
 
-    pub fn set_answer(&self, answer_sdp: String) -> Result<(), String> {
+    pub fn set_answer(&self, answer_sdp: String) -> Result<(), WebRtcError> {
         let pc = self.pc.clone();
         self.rt.block_on(async {
-            let answer =
-                SessionDescription::parse(SdpType::Answer, &answer_sdp).map_err(|e| e.to_string())?;
+            let answer = SessionDescription::parse(SdpType::Answer, &answer_sdp)
+                .map_err(|e| WebRtcError::Sdp(e.to_string()))?;
             pc.set_remote_description(answer)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| WebRtcError::Sdp(e.to_string()))
         })
     }
 
-    pub fn add_candidate(&self, candidate: &str) -> Result<(), String> {
-        let ice_candidate =
-            IceCandidate::from_sdp(candidate).map_err(|e| format!("ICE parse error: {}", e))?;
+    pub fn add_candidate(&self, candidate: &str) -> Result<(), WebRtcError> {
+        let ice_candidate = IceCandidate::from_sdp(candidate)
+            .map_err(|e| WebRtcError::Ice(format!("ICE parse error: {e}")))?;
         self.pc
             .add_ice_candidate(ice_candidate)
-            .map_err(|e| e.to_string())
+            .map_err(|e| WebRtcError::Ice(e.to_string()))
     }
 
     /// Close the PeerConnection. Safe to call from any thread.
@@ -182,14 +209,14 @@ impl WebRtcHandle {
     /// The payload iterator is consumed by `send_many` in one call on the
     /// pipeline thread, avoiding the per-frame channel handoff and temporary
     /// packet vector. Large NAL units reuse pooled FU-A staging buffers.
-    pub fn send_frame(&mut self, frame: H264Frame) -> Result<(), String> {
+    pub fn send_frame(&mut self, frame: H264Frame) -> Result<(), WebRtcError> {
         let ts = self
             .rtp_timestamp
             .fetch_add(self.rtp_ts_per_frame, Ordering::Relaxed);
         let samples = FrameSamples::new(frame, ts, &self.fua_pool);
         self.source
             .send_many(samples)
-            .map_err(|e| format!("WebRTC send error: {}", e))
+            .map_err(|e| WebRtcError::Send(e.to_string()))
     }
 }
 
@@ -246,6 +273,31 @@ impl Drop for PooledBuffer {
     }
 }
 
+/// Write the RFC 6184 FU-A representation of one oversized NAL unit into
+/// `buf`: each fragment is a 2-byte FU indicator/header followed by payload.
+///
+/// This is the single fragmentation algorithm shared by the pooled pipeline
+/// path (`FragmentState`), the `Bytes` packetizer, and the legacy `Vec`
+/// packetizer so fixes cannot drift between copies.
+fn write_fua_fragments(data: &[u8], max_chunk: usize, buf: &mut Vec<u8>) {
+    let nal_header = data[0];
+    let fu_indicator = 0x1c | (nal_header & 0x60);
+    let nal_type = nal_header & 0x1f;
+    let mut offset = 1;
+    while offset < data.len() {
+        let chunk_end = (offset + max_chunk).min(data.len());
+        let is_first = offset == 1;
+        let is_last_fragment = chunk_end >= data.len();
+        let fu_header = (if is_first { 0x80 } else { 0 })
+            | (if is_last_fragment { 0x40 } else { 0 })
+            | nal_type;
+        buf.push(fu_indicator);
+        buf.push(fu_header);
+        buf.extend_from_slice(&data[offset..chunk_end]);
+        offset = chunk_end;
+    }
+}
+
 /// Lazily yields FU-A fragments from one contiguous pooled buffer.
 struct FragmentState {
     buf: Bytes,
@@ -262,25 +314,7 @@ impl FragmentState {
         let payload_len = data.len() - 1;
         let num_fragments = payload_len.div_ceil(max_chunk);
         let mut pooled = pool.take(2 * num_fragments + payload_len);
-        {
-            let buf = &mut pooled.buf;
-            let nal_header = data[0];
-            let fu_indicator = 0x1c | (nal_header & 0x60);
-            let nal_type = nal_header & 0x1f;
-            let mut offset = 1;
-            while offset < data.len() {
-                let chunk_end = (offset + max_chunk).min(data.len());
-                let is_first = offset == 1;
-                let is_last_fragment = chunk_end >= data.len();
-                let fu_header = (if is_first { 0x80 } else { 0 })
-                    | (if is_last_fragment { 0x40 } else { 0 })
-                    | nal_type;
-                buf.push(fu_indicator);
-                buf.push(fu_header);
-                buf.extend_from_slice(&data[offset..chunk_end]);
-                offset = chunk_end;
-            }
-        }
+        write_fua_fragments(data, max_chunk, &mut pooled.buf);
         Self {
             buf: Bytes::from_owner(pooled),
             pos: 0,
@@ -311,33 +345,6 @@ fn media_sample(payload: Bytes, is_last: bool, ts: u32) -> MediaSample {
         is_last_packet: is_last,
         ..Default::default()
     })
-}
-
-fn next_avcc_range(
-    data: &[u8],
-    pos: &mut usize,
-) -> Option<(std::ops::Range<usize>, bool)> {
-    if data.len().saturating_sub(*pos) < 4 {
-        return None;
-    }
-    let nal_size = u32::from_be_bytes([
-        data[*pos],
-        data[*pos + 1],
-        data[*pos + 2],
-        data[*pos + 3],
-    ]) as usize;
-    let start = *pos + 4;
-    let Some(end) = start.checked_add(nal_size) else {
-        *pos = data.len();
-        return None;
-    };
-    if nal_size == 0 || end > data.len() {
-        *pos = data.len();
-        return None;
-    }
-    let is_last = end >= data.len();
-    *pos = end;
-    Some((start..end, is_last))
 }
 
 /// Iterator of `MediaSample`s for one encoded frame. It walks the AVCC data
@@ -386,7 +393,7 @@ impl<'a> FrameSamples<'a> {
             }
         }
         loop {
-            let (range, is_last) = next_avcc_range(&self.data, &mut self.pos)?;
+            let (range, is_last) = next_avcc_nal_range(&self.data, &mut self.pos)?;
             if self.is_keyframe {
                 if let Some(7 | 8) = self.data.get(range.start).map(|b| b & 0x1f) {
                     continue;
@@ -449,26 +456,11 @@ pub fn packetize_nal_bytes_into(
     }
 
     let max_chunk = mtu - 2;
-    let nal_header = data[0];
-    let fu_indicator = 0x1c | (nal_header & 0x60);
-    let nal_type = nal_header & 0x1f;
     let payload_len = data.len() - 1;
     let num_fragments = payload_len.div_ceil(max_chunk);
 
     let mut buf = Vec::with_capacity(2 * num_fragments + payload_len);
-    let mut offset = 1;
-    while offset < data.len() {
-        let chunk_end = (offset + max_chunk).min(data.len());
-        let is_first = offset == 1;
-        let is_last_fragment = chunk_end >= data.len();
-        let fu_header = (if is_first { 0x80 } else { 0 })
-            | (if is_last_fragment { 0x40 } else { 0 })
-            | nal_type;
-        buf.push(fu_indicator);
-        buf.push(fu_header);
-        buf.extend_from_slice(&data[offset..chunk_end]);
-        offset = chunk_end;
-    }
+    write_fua_fragments(&data, max_chunk, &mut buf);
 
     let buf = Bytes::from(buf);
     out.reserve(num_fragments);
@@ -478,10 +470,7 @@ pub fn packetize_nal_bytes_into(
         let chunk_len = remaining.min(max_chunk);
         let total = 2 + chunk_len;
         let is_last_fragment = remaining <= max_chunk;
-        out.push((
-            buf.slice(pos..pos + total),
-            is_last_fragment && is_last_nal,
-        ));
+        out.push((buf.slice(pos..pos + total), is_last_fragment && is_last_nal));
         pos += total;
         remaining -= chunk_len;
     }
@@ -494,11 +483,7 @@ pub fn packetize_nal_bytes_into(
 ///   `Bytes` slice.
 /// - Larger NAL units are FU-A fragmented (RFC 6184) into one contiguous
 ///   allocation; each packet is a zero-copy slice of that buffer.
-pub fn packetize_nal_bytes(
-    data: Bytes,
-    is_last_nal: bool,
-    mtu: usize,
-) -> Vec<(Bytes, bool)> {
+pub fn packetize_nal_bytes(data: Bytes, is_last_nal: bool, mtu: usize) -> Vec<(Bytes, bool)> {
     let mut packets = Vec::new();
     packetize_nal_bytes_into(data, is_last_nal, mtu, &mut packets);
     packets
@@ -508,38 +493,32 @@ pub fn packetize_nal_bytes(
 ///
 /// NAL units smaller than `mtu` are sent as a single packet.
 /// Larger units are fragmented using FU-A (RFC 6184).
-pub fn packetize_nal(
-    data: Vec<u8>,
-    is_last_nal: bool,
-    mtu: usize,
-) -> Vec<(Vec<u8>, bool)> {
+pub fn packetize_nal(data: Vec<u8>, is_last_nal: bool, mtu: usize) -> Vec<(Vec<u8>, bool)> {
     if data.is_empty() {
         return vec![];
     }
     if data.len() <= mtu {
         return vec![(data, is_last_nal)];
     }
-    let nal_header = data[0];
-    let fu_indicator = 0x1c | (nal_header & 0x60);
-    let nal_type = nal_header & 0x1f;
     let max_chunk = mtu - 2;
-    let num_fragments = (data.len() - 1).div_ceil(max_chunk);
+    let payload_len = data.len() - 1;
+    let num_fragments = payload_len.div_ceil(max_chunk);
+    let mut contiguous = Vec::with_capacity(2 * num_fragments + payload_len);
+    write_fua_fragments(&data, max_chunk, &mut contiguous);
+
     let mut packets = Vec::with_capacity(num_fragments);
-    let mut offset = 1;
-    while offset < data.len() {
-        let chunk_end = (offset + max_chunk).min(data.len());
-        let chunk = &data[offset..chunk_end];
-        let is_first = offset == 1;
-        let is_last_fragment = chunk_end >= data.len();
-        let fu_header = (if is_first { 0x80 } else { 0 })
-            | (if is_last_fragment { 0x40 } else { 0 })
-            | nal_type;
-        let mut payload = Vec::with_capacity(2 + chunk.len());
-        payload.push(fu_indicator);
-        payload.push(fu_header);
-        payload.extend_from_slice(chunk);
-        packets.push((payload, is_last_fragment && is_last_nal));
-        offset = chunk_end;
+    let mut pos = 0;
+    let mut remaining = payload_len;
+    while remaining > 0 {
+        let chunk_len = remaining.min(max_chunk);
+        let total = 2 + chunk_len;
+        let is_last_fragment = remaining <= max_chunk;
+        packets.push((
+            contiguous[pos..pos + total].to_vec(),
+            is_last_fragment && is_last_nal,
+        ));
+        pos += total;
+        remaining -= chunk_len;
     }
     packets
 }
@@ -584,7 +563,11 @@ mod tests {
         let mut nal = vec![nal_type];
         nal.extend(std::iter::repeat_n(0xFF, 2400));
         let packets = packetize_nal(nal, true, 1200);
-        assert!(packets.len() >= 2, "should be fragmented into {} packets", packets.len());
+        assert!(
+            packets.len() >= 2,
+            "should be fragmented into {} packets",
+            packets.len()
+        );
         // All packets ≤ MTU
         for p in &packets {
             assert!(p.0.len() <= 1200, "packet too large: {}", p.0.len());
@@ -640,23 +623,42 @@ mod tests {
         let mtu = 1200;
 
         let packets = packetize_nal(nal.clone(), true, mtu);
-        assert!(packets.len() > 8, "10KB NAL should produce many fragments: {}", packets.len());
+        assert!(
+            packets.len() > 8,
+            "10KB NAL should produce many fragments: {}",
+            packets.len()
+        );
 
         // Reassemble: collect all FU-A payloads
         let mut reconstructed = Vec::new();
         for (i, (payload, _)) in packets.iter().enumerate() {
-            assert!(payload.len() <= mtu, "fragment {} exceeds MTU: {}", i, payload.len());
+            assert!(
+                payload.len() <= mtu,
+                "fragment {} exceeds MTU: {}",
+                i,
+                payload.len()
+            );
             let fu_indicator = payload[0];
             let fu_header = payload[1];
             // Verify FU-A indicator (NAL type 28 = 0x1c) with same NRI
             assert_eq!(fu_indicator & 0x1f, 28, "fragment {}: not FU-A", i);
-            assert_eq!(fu_indicator & 0x60, nal_type & 0x60, "fragment {}: NRI mismatch", i);
+            assert_eq!(
+                fu_indicator & 0x60,
+                nal_type & 0x60,
+                "fragment {}: NRI mismatch",
+                i
+            );
             // Verify FU header
             let is_start = (fu_header & 0x80) != 0;
             let is_end = (fu_header & 0x40) != 0;
             assert_eq!(is_start, i == 0, "fragment {}: start bit", i);
             assert_eq!(is_end, i == packets.len() - 1, "fragment {}: end bit", i);
-            assert_eq!(fu_header & 0x1f, nal_type & 0x1f, "fragment {}: NAL type", i);
+            assert_eq!(
+                fu_header & 0x1f,
+                nal_type & 0x1f,
+                "fragment {}: NAL type",
+                i
+            );
             // Append payload (skipping 2-byte FU-A header)
             reconstructed.extend_from_slice(&payload[2..]);
         }
@@ -665,7 +667,10 @@ mod tests {
         assert_eq!(reconstructed, nal[1..], "reconstructed payload mismatch");
 
         // Last packet should carry is_last_nal flag
-        assert!(packets.last().unwrap().1, "last fragment should have is_last=true");
+        assert!(
+            packets.last().unwrap().1,
+            "last fragment should have is_last=true"
+        );
     }
 
     #[test]
@@ -765,7 +770,9 @@ mod tests {
         samples
             .into_iter()
             .map(|sample| match sample {
-                MediaSample::Video(frame) => (frame.data, frame.is_last_packet, frame.rtp_timestamp),
+                MediaSample::Video(frame) => {
+                    (frame.data, frame.is_last_packet, frame.rtp_timestamp)
+                }
                 MediaSample::Audio(_) => panic!("unexpected audio sample"),
             })
             .collect()

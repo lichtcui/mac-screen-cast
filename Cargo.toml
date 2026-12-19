@@ -10,7 +10,6 @@ categories = ["multimedia::video", "command-line-utilities"]
 include = [
     "/src",
     "/docs/resources/player.html",
-    "/resources",
     "/benches",
     "/Cargo.toml",
     "/build.rs",
@@ -41,16 +40,21 @@ videotoolbox = "0.18"
 apple-cf = { version = "0.9", default-features = false, features = ["iosurface"] }
 spin_sleep = "1"
 
-# ── Linux ──
-[target.'cfg(target_os = "linux")'.dependencies]
-pipewire = "0.10"
-zbus = { version = "5", default-features = false, features = ["tokio"] }
-drm-fourcc = "2"
-x11rb = { version = "0.13", features = ["shm", "composite"] }
-libc = "0.2"
-
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
+proptest = "1"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+disallowed_methods = "deny"
 
 [[bench]]
 name = "packetization"

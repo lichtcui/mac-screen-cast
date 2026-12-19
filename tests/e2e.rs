@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::process::Command;
 
 fn binary_path() -> std::path::PathBuf {
@@ -38,6 +40,14 @@ fn help_via_h() {
         .output()
         .expect("failed to run binary");
     assert!(output.status.success());
+}
+
+#[test]
+fn readme_documents_http_api() {
+    let readme = include_str!("../README.md");
+    for endpoint in ["/offer", "/signal", "/latency", "/ready"] {
+        assert!(readme.contains(endpoint), "README missing {endpoint}");
+    }
 }
 
 #[test]

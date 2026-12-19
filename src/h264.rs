@@ -1,8 +1,27 @@
 use std::ffi::c_void;
+use std::fmt;
 
 use bytes::Bytes;
 use videotoolbox::compression::{CompressionSession, EncodedFrame, ProfileLevel};
 use videotoolbox::session::Codec;
+
+/// Errors from VideoToolbox encoder setup or frame encoding.
+#[derive(Debug)]
+pub enum EncodeError {
+    Init(String),
+    Encode(String),
+}
+
+impl fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EncodeError::Init(e) => write!(f, "CompressionSession init failed: {e}"),
+            EncodeError::Encode(e) => write!(f, "VT encode failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for EncodeError {}
 
 /// An encoded H.264 frame in AVCC format.
 ///
@@ -31,7 +50,9 @@ pub struct VtEncoder {
 // documented as thread-safe by Apple. All internal state is protected by the
 // framework. This is safe even though `CompressionSession` doesn't implement
 // `Send`/`Sync` itself.
+#[allow(unsafe_code)] // SAFETY: VTCompressionSession handles are documented thread-safe.
 unsafe impl Send for VtEncoder {}
+#[allow(unsafe_code)] // SAFETY: see above.
 unsafe impl Sync for VtEncoder {}
 
 // Compile-time guard: if VtEncoder's fields ever change to include a non-Send/Sync
@@ -50,7 +71,7 @@ extern "C" {
 }
 
 impl VtEncoder {
-    pub fn new(width: u32, height: u32, fps: u32) -> Result<Self, String> {
+    pub fn new(width: u32, height: u32, fps: u32) -> Result<Self, EncodeError> {
         // Bitrate heuristic: 0.07 bits per pixel per frame ≈ bpp * w * h * fps.
         // 0.07 bpp is a conservative sweet spot for screen content (code UI/text)
         // at 720p–1080p — sharp enough for readable text, no visible banding.
@@ -61,17 +82,27 @@ impl VtEncoder {
         // |------------|--------|--------|
         // | 1280x720   | ~2 Mb  | ~4 Mb  |
         // | 1920x1080  | ~4 Mb  | ~8 Mb  |
-        let bitrate = ((width * height * fps * 7) / 100)
-            .clamp(500_000, 10_000_000);
-        let session = CompressionSession::builder(width as i32, height as i32, Codec::H264)
-            .with_profile_level(ProfileLevel::H264ConstrainedBaselineAutoLevel)
-            .with_real_time(true)
-            .with_allow_frame_reordering(false)
-            .with_expected_frame_rate(fps as f64)
-            .with_max_keyframe_interval((fps * 2) as i32)
-            .with_average_bit_rate(bitrate as i32)
-            .build()
-            .map_err(|e| format!("CompressionSession init failed: {}", e))?;
+        let bitrate = ((width * height * fps * 7) / 100).clamp(500_000, 10_000_000);
+        let build = |profile: Option<ProfileLevel>| {
+            let mut builder = CompressionSession::builder(width as i32, height as i32, Codec::H264)
+                .with_real_time(true)
+                .with_allow_frame_reordering(false)
+                .with_expected_frame_rate(fps as f64)
+                .with_max_keyframe_interval((fps * 2) as i32)
+                .with_average_bit_rate(bitrate as i32);
+            if let Some(profile) = profile {
+                builder = builder.with_profile_level(profile);
+            }
+            builder.build()
+        };
+
+        // Some hardware encoders (notably Intel GPUs on newer macOS) reject
+        // Constrained Baseline Auto Level for small windows. Fall back to
+        // regular Baseline and then to the encoder default.
+        let session = build(Some(ProfileLevel::H264ConstrainedBaselineAutoLevel))
+            .or_else(|_| build(Some(ProfileLevel::H264BaselineAutoLevel)))
+            .or_else(|_| build(None))
+            .map_err(|e| EncodeError::Init(e.to_string()))?;
         Ok(VtEncoder { session })
     }
 
@@ -93,18 +124,21 @@ impl VtEncoder {
         surface: &apple_cf::iosurface::IOSurface,
         frame_num: u64,
         fps: i32,
-    ) -> Result<H264Frame, String> {
+    ) -> Result<H264Frame, EncodeError> {
         let encoded = self
             .session
             .encode(surface, (frame_num as i64, fps))
-            .map_err(|e| format!("VT encode failed: {}", e))?;
+            .map_err(|e| EncodeError::Encode(e.to_string()))?;
 
         let is_keyframe = (encoded.info_flags & 1) != 0;
 
         let params = if is_keyframe {
             extract_sps_pps(&encoded)
         } else {
-            ParamSets { sps: None, pps: None }
+            ParamSets {
+                sps: None,
+                pps: None,
+            }
         };
 
         Ok(H264Frame {
@@ -123,19 +157,28 @@ struct ParamSets {
     pps: Option<Bytes>,
 }
 
+#[allow(unsafe_code)] // SAFETY: documented FFI reads within CMSampleBuffer lifetime.
 fn extract_sps_pps(encoded: &EncodedFrame) -> ParamSets {
     let sb = match encoded.cm_sample_buffer() {
         Some(sb) => sb,
-        None => return ParamSets { sps: None, pps: None },
+        None => {
+            return ParamSets {
+                sps: None,
+                pps: None,
+            }
+        }
     };
 
     // SAFETY: CMSampleBufferGetFormatDescription is a CoreMedia C API.
     // `sb` is a valid CMSampleBuffer from the encoder output (checked above).
-    let fmt_desc: *mut c_void = unsafe {
-        videotoolbox::ffi::CMSampleBufferGetFormatDescription(sb.as_ptr().cast())
-    } as *mut c_void;
+    let fmt_desc: *mut c_void =
+        unsafe { videotoolbox::ffi::CMSampleBufferGetFormatDescription(sb.as_ptr().cast()) }
+            as *mut c_void;
     if fmt_desc.is_null() {
-        return ParamSets { sps: None, pps: None };
+        return ParamSets {
+            sps: None,
+            pps: None,
+        };
     }
 
     // SAFETY: This FFI reads SPS/PPS parameter sets from a CoreMedia format
@@ -194,12 +237,8 @@ fn extract_sps_pps(encoded: &EncodedFrame) -> ParamSets {
 fn scan_for_idr(data: &[u8]) -> bool {
     let mut pos = 0;
     while pos + 5 <= data.len() {
-        let nal_sz = u32::from_be_bytes([
-            data[pos],
-            data[pos + 1],
-            data[pos + 2],
-            data[pos + 3],
-        ]) as usize;
+        let nal_sz =
+            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         if nal_sz == 0 || pos + 4 + nal_sz > data.len() {
             break;
         }
@@ -224,31 +263,35 @@ impl<'a> AvccNalRanges<'a> {
     }
 }
 
+/// Parse the next AVCC length-prefixed NAL unit starting at `*pos`.
+///
+/// Returns `(nal_range, is_last_nal)` and advances `*pos`. Stops at the first
+/// malformed length prefix (empty, truncated, or overflowing).
+pub fn next_avcc_nal_range(data: &[u8], pos: &mut usize) -> Option<(std::ops::Range<usize>, bool)> {
+    if data.len().saturating_sub(*pos) < 4 {
+        return None;
+    }
+    let nal_size =
+        u32::from_be_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]) as usize;
+    let start = *pos + 4;
+    let Some(end) = start.checked_add(nal_size) else {
+        *pos = data.len();
+        return None;
+    };
+    if nal_size == 0 || end > data.len() {
+        *pos = data.len();
+        return None;
+    }
+    let is_last = end >= data.len();
+    *pos = end;
+    Some((start..end, is_last))
+}
+
 impl<'a> Iterator for AvccNalRanges<'a> {
     type Item = (std::ops::Range<usize>, bool);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.pos + 4 > self.data.len() {
-            return None;
-        }
-        let nal_size = u32::from_be_bytes([
-            self.data[self.pos],
-            self.data[self.pos + 1],
-            self.data[self.pos + 2],
-            self.data[self.pos + 3],
-        ]) as usize;
-        let start = self.pos + 4;
-        let Some(end) = start.checked_add(nal_size) else {
-            self.pos = self.data.len();
-            return None;
-        };
-        if nal_size == 0 || end > self.data.len() {
-            self.pos = self.data.len();
-            return None;
-        }
-        let is_last = end >= self.data.len();
-        self.pos = end;
-        Some((start..end, is_last))
+        next_avcc_nal_range(self.data, &mut self.pos)
     }
 }
 
@@ -308,7 +351,9 @@ mod tests {
     #[test]
     fn avcc_nal_units_zero_length() {
         // Zero-length NAL at the end should stop parsing
-        let data = [0x00, 0x00, 0x00, 0x05, 0x41, 0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x00];
+        let data = [
+            0x00, 0x00, 0x00, 0x05, 0x41, 0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x00,
+        ];
         let units = avcc_nal_units(&data);
         assert_eq!(units.len(), 1);
         assert_eq!(units[0].0, &[0x41, 0x01, 0x02, 0x03, 0x04]);

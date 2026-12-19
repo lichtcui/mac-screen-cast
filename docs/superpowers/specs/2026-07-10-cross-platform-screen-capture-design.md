@@ -1,3 +1,6 @@
+> **Status: design reference for the unmerged `feat/cross-platform-linux` branch.**
+> Not implemented on `master`; master is macOS-only.
+
 # 跨平台屏幕捕获设计
 
 ## 概述

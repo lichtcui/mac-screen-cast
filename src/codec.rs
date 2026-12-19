@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,7 +11,7 @@ use base64::Engine as _;
 use bytes::{Bytes, BytesMut};
 use sha1::{Digest, Sha1};
 
-use mac_screen_cast::h264::{AvccNalRanges, H264Frame};
+use crate::h264::{AvccNalRanges, H264Frame};
 
 use crate::tls::TlsConfig;
 
@@ -23,10 +24,39 @@ const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 // Binary protocol sent inside WebSocket binary messages:
 //   Config (type 1): [u8 type][u32 width][u32 height][u32 fps][3 profile bytes][u32 avcc_len][avcc]
 //   Frame  (type 2): [u8 type][u8 flags (bit0=key)][u64 timestamp_us][u32 data_len][AVCC data]
+// All integers are big-endian. Keep these offsets in sync with player.html
+// (locked by tests/protocol.rs).
 
 const MSG_CONFIG: u8 = 1;
 const MSG_FRAME: u8 = 2;
 const FRAME_FLAG_KEY: u8 = 1;
+
+/// Fixed prefix of a config message before the avcC bytes:
+/// type(1) + width(4) + height(4) + fps(4) + profile(3) + avcc_len(4).
+pub const CONFIG_HEADER_LEN: usize = 20;
+/// Fixed prefix of a frame message before the AVCC bytes:
+/// type(1) + flags(1) + timestamp(8) + data_len(4).
+pub const FRAME_HEADER_LEN: usize = 14;
+
+/// Errors from binding or starting the WebCodecs WebSocket server.
+#[derive(Debug)]
+pub enum CodecError {
+    Bind { port: u16, source: String },
+    Listener(String),
+}
+
+impl fmt::Display for CodecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CodecError::Bind { port, source } => {
+                write!(f, "WebCodecs port {port} in use: {source}")
+            }
+            CodecError::Listener(e) => write!(f, "WebCodecs listener setup failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for CodecError {}
 
 #[derive(Clone)]
 struct ConfigCache {
@@ -224,6 +254,12 @@ impl CodecHub {
         clients.retain(|c| !Arc::ptr_eq(c, target));
     }
 
+    /// Number of currently connected clients (used by integration tests to
+    /// wait until a WebSocket handshake has registered).
+    pub fn client_count(&self) -> usize {
+        self.clients.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     fn close_all(&self) {
         let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
         for client in clients.iter() {
@@ -247,7 +283,7 @@ fn build_avcc(sps: &[u8], pps: &[u8]) -> Vec<u8> {
 }
 
 fn config_payload(width: u32, height: u32, fps: u32, profile: [u8; 3], avcc: &[u8]) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(20 + avcc.len());
+    let mut payload = Vec::with_capacity(CONFIG_HEADER_LEN + avcc.len());
     payload.push(MSG_CONFIG);
     payload.extend_from_slice(&width.to_be_bytes());
     payload.extend_from_slice(&height.to_be_bytes());
@@ -255,16 +291,18 @@ fn config_payload(width: u32, height: u32, fps: u32, profile: [u8; 3], avcc: &[u
     payload.extend_from_slice(&profile);
     payload.extend_from_slice(&(avcc.len() as u32).to_be_bytes());
     payload.extend_from_slice(avcc);
+    debug_assert_eq!(payload.len(), CONFIG_HEADER_LEN + avcc.len());
     payload
 }
 
 fn frame_payload(data: &[u8], is_keyframe: bool, ts_us: u64) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(14 + data.len());
+    let mut payload = Vec::with_capacity(FRAME_HEADER_LEN + data.len());
     payload.push(MSG_FRAME);
     payload.push(if is_keyframe { FRAME_FLAG_KEY } else { 0 });
     payload.extend_from_slice(&ts_us.to_be_bytes());
     payload.extend_from_slice(&(data.len() as u32).to_be_bytes());
     payload.extend_from_slice(data);
+    debug_assert_eq!(payload.len(), FRAME_HEADER_LEN + data.len());
     payload
 }
 
@@ -422,9 +460,15 @@ pub struct CodecServer {
     stop: Arc<AtomicBool>,
     thread: thread::JoinHandle<()>,
     hub: Arc<CodecHub>,
+    port: u16,
 }
 
 impl CodecServer {
+    /// Actual bound port (useful when constructed with port 0 in tests).
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     pub fn stop(self) {
         self.stop.store(true, Ordering::Release);
         self.hub.close_all();
@@ -439,12 +483,18 @@ pub fn spawn_codec_server(
     port: u16,
     hub: Arc<CodecHub>,
     tls: Option<TlsConfig>,
-) -> Result<CodecServer, String> {
-    let listener = TcpListener::bind(("0.0.0.0", port))
-        .map_err(|e| format!("WebCodecs port {} in use: {}", port, e))?;
+) -> Result<CodecServer, CodecError> {
+    let listener = TcpListener::bind(("0.0.0.0", port)).map_err(|e| CodecError::Bind {
+        port,
+        source: e.to_string(),
+    })?;
+    let bound_port = listener
+        .local_addr()
+        .map(|addr| addr.port())
+        .unwrap_or(port);
     listener
         .set_nonblocking(true)
-        .map_err(|e| format!("WebCodecs listener setup failed: {}", e))?;
+        .map_err(|e| CodecError::Listener(e.to_string()))?;
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = stop.clone();
@@ -466,12 +516,18 @@ pub fn spawn_codec_server(
         hub_thread.close_all();
     });
 
-    Ok(CodecServer { stop, thread, hub })
+    Ok(CodecServer {
+        stop,
+        thread,
+        hub,
+        port: bound_port,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn test_frame(key: bool) -> H264Frame {
         let sps = Bytes::from_static(&[0x67, 0x42, 0xC0, 0x1F, 0xAA]);
@@ -612,13 +668,38 @@ mod tests {
         assert_eq!(u32::from_be_bytes(cfg[9..13].try_into().unwrap()), 30);
         assert_eq!(&cfg[13..16], &[0x42, 0xC0, 0x1F]);
         assert_eq!(u32::from_be_bytes(cfg[16..20].try_into().unwrap()), 3);
-        assert_eq!(&cfg[20..], &[1, 2, 3]);
+        assert_eq!(CONFIG_HEADER_LEN, 20);
+        assert_eq!(&cfg[CONFIG_HEADER_LEN..], &[1, 2, 3]);
 
         let frame = frame_payload(&[9, 8, 7], true, 42);
         assert_eq!(frame[0], MSG_FRAME);
         assert_eq!(frame[1], FRAME_FLAG_KEY);
         assert_eq!(u64::from_be_bytes(frame[2..10].try_into().unwrap()), 42);
         assert_eq!(u32::from_be_bytes(frame[10..14].try_into().unwrap()), 3);
-        assert_eq!(&frame[14..], &[9, 8, 7]);
+        assert_eq!(FRAME_HEADER_LEN, 14);
+        assert_eq!(&frame[FRAME_HEADER_LEN..], &[9, 8, 7]);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn ws_frame_length_encoding_round_trips(
+            payload in prop::collection::vec(any::<u8>(), 0..70_000),
+        ) {
+            let frame = encode_ws_frame(0x2, &payload);
+            prop_assert_eq!(frame[0], 0x82);
+            let (header_len, encoded_len) = match frame[1] {
+                126 => (4usize, u16::from_be_bytes([frame[2], frame[3]]) as usize),
+                127 => (
+                    10usize,
+                    u64::from_be_bytes(frame[2..10].try_into().unwrap()) as usize,
+                ),
+                n => (2usize, n as usize),
+            };
+            prop_assert_eq!(encoded_len, payload.len());
+            prop_assert_eq!(&frame[header_len..], &payload[..]);
+            prop_assert_eq!(frame.len(), header_len + payload.len());
+        }
     }
 }

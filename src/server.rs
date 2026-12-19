@@ -1,3 +1,4 @@
+use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
@@ -8,8 +9,26 @@ use std::time::Duration;
 
 use tiny_http::{Header, Response};
 
-use crate::state::{rw_read, rw_write, SharedState};
+use crate::state::SharedState;
 use crate::tls::TlsConfig;
+
+/// Errors from binding or starting the HTTP/HTTPS server.
+#[derive(Debug)]
+pub enum ServerError {
+    Bind { port: u16, source: String },
+    Listener(String),
+}
+
+impl fmt::Display for ServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ServerError::Bind { port, source } => write!(f, "Port {port} in use: {source}"),
+            ServerError::Listener(e) => write!(f, "HTTPS listener setup failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ServerError {}
 
 /// A visible window.
 #[derive(Debug, serde::Serialize)]
@@ -27,7 +46,10 @@ import CoreGraphics
 let w = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as! [[String:Any]]
 for x in w { if let n = x[kCGWindowName as String] as? String, !n.isEmpty,
                 let o = x[kCGWindowOwnerName as String] as? String,
-                let l = x[kCGWindowLayer as String] as? NSNumber, l.intValue == 0 {
+                let l = x[kCGWindowLayer as String] as? NSNumber, l.intValue == 0,
+                let b = x[kCGWindowBounds as String] as? [String:Any],
+                ((b["Width"] as? NSNumber)?.doubleValue ?? 0) >= 64,
+                ((b["Height"] as? NSNumber)?.doubleValue ?? 0) >= 64 {
                   print("\(x[kCGWindowNumber as String] as! NSNumber) ||| \(o) ||| \(n)") } }
 "#;
     let out = match Command::new("swift").arg("-e").arg(script).output() {
@@ -156,8 +178,8 @@ pub fn get_ip() -> String {
 
 // ── Content-Type helpers ──
 
-#[derive(Clone, Copy)]
-enum ContentKind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentKind {
     Html,
     Sdp,
     Json,
@@ -176,6 +198,8 @@ impl ContentKind {
 }
 
 fn content_header(kind: ContentKind) -> Header {
+    // The content types are compile-time constants with valid header characters.
+    #[allow(clippy::expect_used)]
     Header::from_bytes("Content-Type", kind.content_type()).expect("static Content-Type header")
 }
 
@@ -213,8 +237,7 @@ fn handle_signal(state: &SharedState, body: &str) -> bool {
     let Some(sdp) = v["sdp"].as_str() else {
         return false;
     };
-    let wr = rw_read(&state.wr_handle).clone();
-    let Some(wr) = wr else {
+    let Some(wr) = state.webrtc_handle() else {
         return false;
     };
     if wr.set_answer(sdp.to_string()).is_err() {
@@ -228,71 +251,70 @@ fn handle_signal(state: &SharedState, body: &str) -> bool {
             }
         }
     }
-    state.wr_connected.store(true, Ordering::Relaxed);
+    state.mark_signal_complete();
     eprintln!("\n  Signal exchange complete");
     true
 }
 
 // ── Request routing shared by HTTP and HTTPS listeners ──
 
-fn handle_request(
+/// Transport-independent HTTP response returned by [`handle_request`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub kind: ContentKind,
+    pub body: Vec<u8>,
+}
+
+fn response(status: u16, kind: ContentKind, body: impl Into<Vec<u8>>) -> HttpResponse {
+    HttpResponse {
+        status,
+        kind,
+        body: body.into(),
+    }
+}
+
+/// Route one request. Method matching is explicit so a GET can never trigger
+/// `/signal` on either transport.
+pub fn handle_request(
     state: &SharedState,
     page: &[u8],
+    method: &str,
     path: &str,
     body: &str,
-) -> (u16, ContentKind, Vec<u8>) {
-    match path {
-        "/" => (200, ContentKind::Html, page.to_vec()),
-        "/offer" => {
-            let was_connected = state.wr_connected.swap(false, Ordering::Relaxed);
-            let missing = rw_read(&state.wr_handle).is_none();
-            if was_connected || missing {
-                let old = rw_write(&state.wr_handle).take();
-                if let Some(old) = old {
-                    old.close();
-                }
-                match state.install_webrtc() {
-                    Ok(()) if was_connected => {
-                        eprintln!("\n  WebRTC offer recreated for refresh")
-                    }
-                    Ok(()) => eprintln!("\n  WebRTC offer ready"),
-                    Err(e) => eprintln!("\n  WebRTC init failed: {}", e),
-                }
-            }
-            match rw_read(&state.wr_handle).as_ref() {
-                Some(wr) => (200, ContentKind::Sdp, wr.offer.clone().into_bytes()),
-                None => (
-                    503,
-                    ContentKind::Json,
-                    Vec::from("{\"error\":\"not ready\"}"),
-                ),
-            }
-        }
-        "/signal" => {
-            let ok = handle_signal(state, body);
-            let (status, body) = if ok {
-                (200, "{\"status\":\"ok\"}")
+) -> HttpResponse {
+    if body.len() > MAX_HTTP_BODY_BYTES {
+        return response(413, ContentKind::Json, "{\"error\":\"payload too large\"}");
+    }
+    match (method, path) {
+        ("GET", "/") => response(200, ContentKind::Html, page.to_vec()),
+        ("GET", "/offer") => match state.offer_sdp() {
+            Some(offer) => response(200, ContentKind::Sdp, offer.into_bytes()),
+            None => response(503, ContentKind::Json, "{\"error\":\"not ready\"}"),
+        },
+        ("POST", "/signal") => {
+            if handle_signal(state, body) {
+                response(200, ContentKind::Json, "{\"status\":\"ok\"}")
             } else {
-                (500, "{\"error\":\"signal failed\"}")
-            };
-            (status, ContentKind::Json, body.as_bytes().to_vec())
-        }
-        "/latency" => {
-            let ms = state.latest_latency.load(Ordering::Relaxed);
-            (200, ContentKind::Text, format!("{}", ms).into_bytes())
-        }
-        "/ready" => {
-            if state.ready.load(Ordering::Acquire) {
-                (200, ContentKind::Text, Vec::from("ok"))
-            } else {
-                (503, ContentKind::Text, Vec::from("not ready"))
+                response(500, ContentKind::Json, "{\"error\":\"signal failed\"}")
             }
         }
-        _ => (
-            404,
-            ContentKind::Json,
-            Vec::from("{\"error\":\"not found\"}"),
+        ("GET", "/latency") => response(
+            200,
+            ContentKind::Text,
+            format!("{}", state.latency_ms()).into_bytes(),
         ),
+        ("GET", "/ready") => {
+            if state.is_ready() {
+                response(200, ContentKind::Text, "ok")
+            } else {
+                response(503, ContentKind::Text, "not ready")
+            }
+        }
+        (_, "/" | "/offer" | "/signal" | "/latency" | "/ready") => {
+            response(405, ContentKind::Json, "{\"error\":\"method not allowed\"}")
+        }
+        _ => response(404, ContentKind::Json, "{\"error\":\"not found\"}"),
     }
 }
 
@@ -310,9 +332,15 @@ enum HttpShutdown {
 pub struct HttpServer {
     shutdown: HttpShutdown,
     thread: thread::JoinHandle<()>,
+    port: u16,
 }
 
 impl HttpServer {
+    /// Actual bound port (useful when constructed with port 0 in tests).
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     pub fn stop(self) {
         match &self.shutdown {
             HttpShutdown::Plain(server) => server.unblock(),
@@ -325,70 +353,95 @@ impl HttpServer {
 pub fn spawn_http_server(
     state: Arc<SharedState>,
     tls: Option<TlsConfig>,
-) -> Result<HttpServer, String> {
+) -> Result<HttpServer, ServerError> {
     match tls {
         Some(config) => spawn_https_server(state, config),
         None => spawn_plain_http_server(state),
     }
 }
 
-fn spawn_plain_http_server(state: Arc<SharedState>) -> Result<HttpServer, String> {
-    let port = state.info.port;
-    let server = tiny_http::Server::http(format!("0.0.0.0:{}", port))
-        .map_err(|e| format!("Port {} in use: {}", port, e))?;
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+/// Maximum accepted request body for both plain HTTP and HTTPS.
+pub const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+
+fn spawn_plain_http_server(state: Arc<SharedState>) -> Result<HttpServer, ServerError> {
+    let port = state.info().port;
+    let server =
+        tiny_http::Server::http(format!("0.0.0.0:{}", port)).map_err(|e| ServerError::Bind {
+            port,
+            source: e.to_string(),
+        })?;
+    let bound_port = server
+        .server_addr()
+        .to_ip()
+        .map(|addr| addr.port())
+        .unwrap_or(port);
     let ip = get_ip();
-    let url = format!("http://{}:{}", ip, port);
+    let url = format!("http://{}:{}", ip, bound_port);
     eprintln!("\n  WebRTC stream \u{2192}  {}", url);
     print_qr(&url);
 
     // Static page content: render/escape once instead of on every GET /.
-    let page = html(state.info.fps, &state.info.window_name, state.info.ws_port).into_bytes();
+    let page = html(
+        state.info().fps,
+        &state.info().window_name,
+        state.info().ws_port,
+    )
+    .into_bytes();
 
     let server = Arc::new(server);
     let server_thread = server.clone();
     let thread = thread::spawn(move || loop {
-        if state.stop.load(Ordering::Relaxed) {
+        if state.is_stopped() {
             break;
         }
         let mut req = match server_thread.recv() {
             Ok(req) => req,
             Err(_) => break,
         };
+        let method = req.method().as_str().to_string();
         let path = req.url().split('?').next().unwrap_or("/").to_string();
         let body = if path == "/signal" {
             let mut body = String::new();
-            if req.as_reader().read_to_string(&mut body).is_err() {
+            // Read one byte past the limit so handle_request can return 413.
+            let mut limited = req.as_reader().take((MAX_HTTP_BODY_BYTES + 1) as u64);
+            if limited.read_to_string(&mut body).is_err() {
                 body.clear();
             }
             body
         } else {
             String::new()
         };
-        let (status, kind, data) = handle_request(&state, &page, &path, &body);
-        let resp = Response::from_data(data)
-            .with_status_code(status)
-            .with_header(content_header(kind));
-        req.respond(resp).ok();
+        let resp = handle_request(&state, &page, &method, &path, &body);
+        let tiny_resp = Response::from_data(resp.body)
+            .with_status_code(resp.status)
+            .with_header(content_header(resp.kind))
+            .with_header(content_header_value("Cache-Control", "no-store"));
+        req.respond(tiny_resp).ok();
     });
 
     Ok(HttpServer {
         shutdown: HttpShutdown::Plain(server),
         thread,
+        port: bound_port,
     })
+}
+
+fn content_header_value(name: &str, value: &str) -> Header {
+    #[allow(clippy::expect_used)]
+    Header::from_bytes(name, value).expect("static header")
 }
 
 const HTTPS_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTPS_ACCEPT_POLL: Duration = Duration::from_millis(10);
-const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
-const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
 }
 
 /// Read one simple HTTP/1.x request from a (TLS) stream.
-/// Returns `(path_without_query, body)`.
-fn read_http_request<S: Read>(stream: &mut S) -> Option<(String, String)> {
+/// Returns `(method, path_without_query, body)`.
+fn read_http_request<S: Read>(stream: &mut S) -> Option<(String, String, String)> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     let header_end = loop {
@@ -410,7 +463,7 @@ fn read_http_request<S: Read>(stream: &mut S) -> Option<(String, String)> {
     let mut lines = head.split("\r\n");
     let request_line = lines.next()?;
     let mut parts = request_line.split_whitespace();
-    let _method = parts.next()?;
+    let method = parts.next()?.to_string();
     let target = parts.next()?;
     let path = target.split('?').next().unwrap_or("/").to_string();
 
@@ -438,13 +491,15 @@ fn read_http_request<S: Read>(stream: &mut S) -> Option<(String, String)> {
     }
     body.truncate(content_length);
     let body = String::from_utf8(body).ok()?;
-    Some((path, body))
+    Some((method, path, body))
 }
 
 fn status_reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "OK",
@@ -466,44 +521,56 @@ fn serve_https_connection(
         return;
     };
     let mut stream = rustls::StreamOwned::new(conn, stream);
-    let Some((path, body)) = read_http_request(&mut stream) else {
+    let Some((method, path, body)) = read_http_request(&mut stream) else {
         return;
     };
-    let (status, kind, data) = handle_request(&state, &page, &path, &body);
+    let resp = handle_request(&state, &page, &method, &path, &body);
     let head = format!(
         "HTTP/1.1 {} {}\r\n\
          Content-Type: {}\r\n\
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
          Connection: close\r\n\r\n",
-        status,
-        status_reason(status),
-        kind.content_type(),
-        data.len()
+        resp.status,
+        status_reason(resp.status),
+        resp.kind.content_type(),
+        resp.body.len()
     );
     if stream.write_all(head.as_bytes()).is_err() {
         return;
     }
-    if stream.write_all(&data).is_err() {
+    if stream.write_all(&resp.body).is_err() {
         return;
     }
     let _ = stream.flush();
 }
 
-fn spawn_https_server(state: Arc<SharedState>, tls: TlsConfig) -> Result<HttpServer, String> {
-    let port = state.info.port;
-    let listener =
-        TcpListener::bind(("0.0.0.0", port)).map_err(|e| format!("Port {} in use: {}", port, e))?;
+fn spawn_https_server(state: Arc<SharedState>, tls: TlsConfig) -> Result<HttpServer, ServerError> {
+    let port = state.info().port;
+    let listener = TcpListener::bind(("0.0.0.0", port)).map_err(|e| ServerError::Bind {
+        port,
+        source: e.to_string(),
+    })?;
+    let bound_port = listener
+        .local_addr()
+        .map(|addr| addr.port())
+        .unwrap_or(port);
     listener
         .set_nonblocking(true)
-        .map_err(|e| format!("HTTPS listener setup failed: {}", e))?;
+        .map_err(|e| ServerError::Listener(e.to_string()))?;
     let ip = get_ip();
-    let url = format!("https://{}:{}", ip, port);
+    let url = format!("https://{}:{}", ip, bound_port);
     eprintln!("\n  WebRTC stream \u{2192}  {}", url);
     print_qr(&url);
 
-    let page =
-        Arc::new(html(state.info.fps, &state.info.window_name, state.info.ws_port).into_bytes());
+    let page = Arc::new(
+        html(
+            state.info().fps,
+            &state.info().window_name,
+            state.info().ws_port,
+        )
+        .into_bytes(),
+    );
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = stop.clone();
     let thread = thread::spawn(move || {
@@ -526,6 +593,7 @@ fn spawn_https_server(state: Arc<SharedState>, tls: TlsConfig) -> Result<HttpSer
     Ok(HttpServer {
         shutdown: HttpShutdown::Tls(stop),
         thread,
+        port: bound_port,
     })
 }
 
@@ -601,7 +669,7 @@ mod tests {
         let mut cursor = std::io::Cursor::new(&req[..]);
         assert_eq!(
             read_http_request(&mut cursor),
-            Some(("/signal".into(), "{}".into()))
+            Some(("POST".into(), "/signal".into(), "{}".into()))
         );
     }
 
@@ -610,5 +678,54 @@ mod tests {
         let ip = get_ip();
         assert!(!ip.is_empty());
         assert!(ip.contains('.'));
+    }
+
+    fn test_state() -> SharedState {
+        SharedState::new(crate::state::StreamInfo {
+            fps: 30,
+            out_w: 640,
+            out_h: 480,
+            port: 0,
+            ws_port: 0,
+            window_name: "test".into(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn routes_enforce_method_and_status_codes() {
+        let state = test_state();
+        let page = b"<html></html>";
+
+        let not_ready = handle_request(&state, page, "GET", "/ready", "");
+        assert_eq!(not_ready.status, 503);
+        state.mark_ready();
+        let ready = handle_request(&state, page, "GET", "/ready", "");
+        assert_eq!(ready.status, 200);
+        assert_eq!(ready.body, b"ok");
+
+        state.set_latency_ms(42);
+        let latency = handle_request(&state, page, "GET", "/latency", "");
+        assert_eq!(latency.status, 200);
+        assert_eq!(latency.body, b"42");
+
+        assert_eq!(
+            handle_request(&state, page, "GET", "/signal", "").status,
+            405
+        );
+        assert_eq!(handle_request(&state, page, "POST", "/", "").status, 405);
+        assert_eq!(
+            handle_request(&state, page, "GET", "/unknown", "").status,
+            404
+        );
+    }
+
+    #[test]
+    fn oversized_body_is_rejected_with_413() {
+        let state = test_state();
+        let page = b"<html></html>";
+        let body = "x".repeat(MAX_HTTP_BODY_BYTES + 1);
+        let resp = handle_request(&state, page, "POST", "/signal", &body);
+        assert_eq!(resp.status, 413);
     }
 }

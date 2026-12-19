@@ -1,0 +1,7 @@
+# Custom deterministic guardrails (Poteto pyramid, layer 2).
+# Error messages should name the root cause and the preferred replacement so
+# an agent can self-correct on the next loop.
+
+disallowed-methods = [
+    { path = "std::process::exit", reason = "Return Result/ExitCode to main() instead: deep exit skips cleanup and cannot be tested. Only signal handlers may force-exit with a local allow." },
+]

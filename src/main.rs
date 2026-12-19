@@ -1,9 +1,4 @@
-mod capture;
-mod codec;
-mod server;
-mod state;
-mod tls;
-mod update_checker;
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -15,10 +10,15 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod capture;
+
 use clap::Parser;
 use mac_screen_cast::h264;
+use mac_screen_cast::{codec, server, state, tls, update_checker};
 use screencapturekit::prelude::*;
-use state::{rw_read, SharedState, StreamInfo};
+use state::{SharedState, StreamInfo};
+
+type AppResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 // ── CLI argument parsing via clap derive ──
 
@@ -249,13 +249,13 @@ fn wait_for_http_ready(
 /// Spawn one independent stream process per window for linear aggregate
 /// throughput scaling. Each child owns its own capture/encoder/HTTP/WebCodecs
 /// pipeline, so windows do not contend on a shared runtime or frame queue.
-fn run_multi(cli: &Cli) -> Result<(), String> {
+fn run_multi(cli: &Cli) -> AppResult<()> {
     validate_multi_windows(cli)?;
     let tls_enabled = validate_tls_options(cli.tls_cert.as_deref(), cli.tls_key.as_deref())?;
     if tls_enabled {
-        let cert = cli.tls_cert.as_deref().expect("validated tls cert");
-        let key = cli.tls_key.as_deref().expect("validated tls key");
-        tls::load_server_config(cert, key)?;
+        if let (Some(cert), Some(key)) = (cli.tls_cert.as_deref(), cli.tls_key.as_deref()) {
+            tls::load_server_config(cert, key)?;
+        }
     }
     let base_ws = resolve_ws_port(cli.port, cli.ws_port)?;
     let ports = multi_instance_ports(cli.port, base_ws, cli.windows.len())?;
@@ -264,7 +264,11 @@ fn run_multi(cli: &Cli) -> Result<(), String> {
     let ip = server::get_ip();
     let http_scheme = if tls_enabled { "https" } else { "http" };
     let ws_scheme = if tls_enabled { "wss" } else { "ws" };
-    let tls_client = tls_enabled.then(tls::insecure_client_config);
+    let tls_client = if tls_enabled {
+        Some(tls::insecure_client_config()?)
+    } else {
+        None
+    };
 
     eprintln!(
         "  Starting {} parallel stream processes:",
@@ -310,19 +314,23 @@ fn run_multi(cli: &Cli) -> Result<(), String> {
                     ws
                 );
                 children.push(Some(child));
-                let child = children.last_mut().expect("just pushed");
-                if let Some(c) = child.as_mut() {
-                    if let Err(e) =
-                        wait_for_http_ready(http, c, Duration::from_secs(12), tls_client.as_ref())
-                    {
+                if let Some(child) = children.last_mut().and_then(|slot| slot.as_mut()) {
+                    if let Err(e) = wait_for_http_ready(
+                        http,
+                        child,
+                        Duration::from_secs(12),
+                        tls_client.as_ref(),
+                    ) {
                         kill_children(&mut children);
-                        return Err(format!("Stream for window {} did not start: {}", wid, e));
+                        return Err(
+                            format!("Stream for window {} did not start: {}", wid, e).into()
+                        );
                     }
                 }
             }
             Err(e) => {
                 kill_children(&mut children);
-                return Err(format!("Failed to start stream for window {}: {}", wid, e));
+                return Err(format!("Failed to start stream for window {}: {}", wid, e).into());
             }
         }
     }
@@ -333,7 +341,7 @@ fn run_multi(cli: &Cli) -> Result<(), String> {
         stop_handler.store(true, Ordering::Relaxed);
     }) {
         kill_children(&mut children);
-        return Err(format!("Ctrl+C handler failed: {}", e));
+        return Err(format!("Ctrl+C handler failed: {}", e).into());
     }
 
     let mut remaining = children.len();
@@ -393,23 +401,18 @@ struct CaptureSetup {
     filter: SCContentFilter,
 }
 
-fn init_capture(wid: u32, max_w: u32) -> CaptureSetup {
-    let content = SCShareableContent::get().unwrap_or_else(|e| {
-        eprintln!("ScreenCaptureKit error: {e}");
-        eprintln!(
-            "Grant Screen Recording permission in \
+fn init_capture(wid: u32, max_w: u32) -> AppResult<CaptureSetup> {
+    let content = SCShareableContent::get().map_err(|e| {
+        format!(
+            "ScreenCaptureKit error: {e}\nGrant Screen Recording permission in \
              System Settings > Privacy & Security > Screen Recording."
-        );
-        std::process::exit(1);
-    });
+        )
+    })?;
     let windows = content.windows();
     let window = windows
         .iter()
         .find(|w| w.window_id() == wid)
-        .unwrap_or_else(|| {
-            eprintln!("Window {wid} not found — try --list to see available windows.");
-            std::process::exit(1);
-        });
+        .ok_or_else(|| format!("Window {wid} not found — try --list to see available windows."))?;
     let frame = window.frame();
     let nw = frame.size().width as u32;
     let nh = frame.size().height as u32;
@@ -423,11 +426,11 @@ fn init_capture(wid: u32, max_w: u32) -> CaptureSetup {
 
     let filter = SCContentFilter::create().with_window(window).build();
 
-    CaptureSetup {
+    Ok(CaptureSetup {
         out_w: ow & !1,
         out_h: oh & !1,
         filter,
-    }
+    })
 }
 
 // ── Interactive window picker ──
@@ -440,11 +443,10 @@ fn truncate_title(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn select_window_interactively() -> (u32, String) {
+fn select_window_interactively() -> AppResult<Option<(u32, String)>> {
     let wins = server::list_windows();
     if wins.is_empty() {
-        eprintln!("No windows found");
-        std::process::exit(1);
+        return Err("No windows found".into());
     }
     let mut seen = std::collections::HashSet::new();
     let uq: Vec<&server::Window> = wins
@@ -467,15 +469,15 @@ fn select_window_interactively() -> (u32, String) {
 
     if let Ok(n) = s.trim().parse::<usize>() {
         if n >= 1 && n <= uq.len() {
-            return (uq[n - 1].id, uq[n - 1].app.clone());
+            return Ok(Some((uq[n - 1].id, uq[n - 1].app.clone())));
         }
     }
-    std::process::exit(0);
+    Ok(None)
 }
 
 // ── Print window list and exit ──
 
-fn print_windows_and_exit(json: bool) {
+fn print_windows(json: bool) -> AppResult<()> {
     if json {
         println!("{}", server::list_windows_json());
     } else {
@@ -483,7 +485,7 @@ fn print_windows_and_exit(json: bool) {
             println!("{:>5} | {} | {}", w.id, w.app, w.title);
         }
     }
-    std::process::exit(0);
+    Ok(())
 }
 
 // ── Encoder thread: decoupled from capture for pipeline parallelism ──
@@ -501,11 +503,11 @@ fn spawn_encoder_thread(
     state: Arc<SharedState>,
 ) -> thread::JoinHandle<()> {
     const ENCODE_ERROR_THROTTLE: Duration = Duration::from_secs(5);
-    let fps = state.info.fps;
+    let fps = state.info().fps;
     let encoder_timeout = Duration::from_millis((1000 / fps).max(16) as u64);
     thread::spawn(move || {
         let mut last_error_log = Instant::now();
-        while !state.stop.load(Ordering::Relaxed) {
+        while !state.is_stopped() {
             match raw_rx.recv_timeout(encoder_timeout) {
                 Ok(raw) => {
                     if let Some(pb) = raw.sample.image_buffer() {
@@ -534,18 +536,25 @@ fn spawn_encoder_thread(
 
 // ── Setup Ctrl+C handler ──
 
+/// Last-resort force exit from the Ctrl+C signal handler (documented behavior:
+/// a second Ctrl+C exits immediately when graceful shutdown hangs).
+#[allow(clippy::disallowed_methods)]
+fn force_exit() -> ! {
+    std::process::exit(1)
+}
+
 fn setup_ctrlc_handler(state: Arc<SharedState>) {
     let weak = Arc::downgrade(&state);
     ctrlc::set_handler(move || {
         let Some(state) = weak.upgrade() else {
             return;
         };
-        if state.ctrlc_count.swap(true, Ordering::Relaxed) {
+        if state.second_ctrlc() {
             eprintln!("\nForce exit");
-            std::process::exit(1);
+            force_exit();
         }
         eprintln!("\nStopping (Ctrl+C again to force)...");
-        state.stop.store(true, Ordering::Relaxed);
+        state.request_stop();
     })
     .ok();
 }
@@ -569,25 +578,22 @@ fn run_pipeline(
     let mut prev_send: u64 = 0;
     let mut last_send_error_log: Option<Instant> = None;
 
-    let mut wr_cached = rw_read(&state.wr_handle).clone();
-    let mut wr_ver = state.wr_version.load(Ordering::Acquire);
+    let mut wr_cached = None;
+    let mut wr_ver = 0;
+    state.refresh_webrtc(&mut wr_cached, &mut wr_ver);
 
-    while !state.stop.load(Ordering::Relaxed) {
+    while !state.is_stopped() {
         match frame_rx.recv_timeout(Duration::from_millis(100)) {
             Ok((frame, cap_time)) => {
-                let v = state.wr_version.load(Ordering::Acquire);
-                if v != wr_ver {
-                    wr_cached = rw_read(&state.wr_handle).clone();
-                    wr_ver = v;
-                }
+                state.refresh_webrtc(&mut wr_cached, &mut wr_ver);
 
                 send_count += 1;
                 last_send = Instant::now();
 
                 // Publish to WebCodecs/WebSocket clients independently of
                 // WebRTC; the encoded Bytes are shared cheaply between paths.
-                state.codec.publish(&frame);
-                state.ready.store(true, Ordering::Release);
+                state.codec().publish(&frame);
+                state.mark_ready();
 
                 if let Some(wr) = wr_cached.as_mut() {
                     if let Err(e) = wr.send_frame(frame) {
@@ -600,16 +606,14 @@ fn run_pipeline(
                     }
                 }
 
-                state
-                    .latest_latency
-                    .store(cap_time.elapsed().as_millis() as u64, Ordering::Relaxed);
+                state.set_latency_ms(cap_time.elapsed().as_millis() as u64);
 
                 let elapsed = last_stats.elapsed();
                 if elapsed >= Duration::from_secs(1) {
-                    let cap_total = state.frame_count.load(Ordering::Relaxed);
+                    let cap_total = state.frame_count();
                     let cap_fps = (cap_total - prev_cap) as f64 / elapsed.as_secs_f64();
                     let snd_fps = (send_count - prev_send) as f64 / elapsed.as_secs_f64();
-                    let lat = state.latest_latency.load(Ordering::Relaxed);
+                    let lat = state.latency_ms();
                     eprint!(
                         "\r  cap: {:.0}fps  send: {:.0}fps  lat: {}ms  [total: {}]  ",
                         cap_fps, snd_fps, lat, send_count,
@@ -628,7 +632,7 @@ fn run_pipeline(
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 eprintln!("\n  Encoder channel disconnected");
-                state.stop.store(true, Ordering::Relaxed);
+                state.request_stop();
                 break;
             }
         }
@@ -645,52 +649,47 @@ fn run_pipeline(
     drop(wr_cached);
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     let _ =
         rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
 
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("  {}", e);
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> AppResult<()> {
     let cli = Cli::parse();
 
     // --list: print windows and exit
     if cli.list {
-        print_windows_and_exit(cli.json);
+        return print_windows(cli.json);
     }
 
     // --windows: one independent child process per window for parallel
     // throughput scaling.
     if !cli.windows.is_empty() {
-        if let Err(e) = run_multi(&cli) {
-            eprintln!("  {}", e);
-            std::process::exit(1);
-        }
-        return;
+        return run_multi(&cli);
     }
 
-    let ws_port = match resolve_ws_port(cli.port, cli.ws_port) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("  {}", e);
-            std::process::exit(1);
-        }
-    };
+    let ws_port = resolve_ws_port(cli.port, cli.ws_port)?;
 
-    let tls_config = match validate_tls_options(cli.tls_cert.as_deref(), cli.tls_key.as_deref()) {
-        Ok(false) => None,
-        Ok(true) => {
-            let cert = cli.tls_cert.as_deref().expect("validated tls cert");
-            let key = cli.tls_key.as_deref().expect("validated tls key");
-            match tls::load_server_config(cert, key) {
-                Ok(config) => Some(config),
-                Err(e) => {
-                    eprintln!("  {}", e);
-                    std::process::exit(1);
-                }
-            }
-        }
-        Err(e) => {
-            eprintln!("  {}", e);
-            std::process::exit(1);
-        }
+    let tls_config = if validate_tls_options(cli.tls_cert.as_deref(), cli.tls_key.as_deref())? {
+        let cert = cli
+            .tls_cert
+            .as_deref()
+            .ok_or("--tls-cert requires --tls-key")?;
+        let key = cli
+            .tls_key
+            .as_deref()
+            .ok_or("--tls-key requires --tls-cert")?;
+        Some(tls::load_server_config(cert, key)?)
+    } else {
+        None
     };
     let tls_enabled = tls_config.is_some();
 
@@ -701,21 +700,27 @@ fn main() {
     // Resolve window ID: CLI arg or interactive picker
     let (wid, window_name) = match cli.window_id {
         Some(id) if id > 0 => (id, String::from("mac-screen-cast")),
-        _ => select_window_interactively(),
+        _ => match select_window_interactively()? {
+            Some(selection) => selection,
+            None => return Ok(()),
+        },
     };
 
     // ── Initialize CoreGraphics ──
     // SAFETY: sc_initialize_core_graphics() is an FFI function exported by
     // the screencapturekit crate. It initializes CoreGraphics internals and
     // must be called once before any SCStream usage in command-line tools.
-    unsafe { screencapturekit::ffi::sc_initialize_core_graphics() }
+    #[allow(unsafe_code)]
+    unsafe {
+        screencapturekit::ffi::sc_initialize_core_graphics()
+    }
 
     // ── Compute output dimensions + build capture filter ──
     let CaptureSetup {
         out_w,
         out_h,
         filter,
-    } = init_capture(wid, cli.width);
+    } = init_capture(wid, cli.width)?;
 
     eprintln!(
         "  Capture {}x{} @ {}fps, output to :{}",
@@ -724,10 +729,8 @@ fn main() {
 
     // ── Init H.264 encoder ──
     let encoder = Arc::new(
-        h264::VtEncoder::new(out_w, out_h, cli.fps).unwrap_or_else(|e| {
-            eprintln!("Encoder init failed: {e}");
-            std::process::exit(1);
-        }),
+        h264::VtEncoder::new(out_w, out_h, cli.fps)
+            .map_err(|e| format!("Encoder init failed: {e}"))?,
     );
 
     // ── Channels ──
@@ -742,7 +745,7 @@ fn main() {
         port: cli.port,
         ws_port,
         window_name,
-    }));
+    })?);
 
     // ── Ctrl+C handler ──
     setup_ctrlc_handler(state.clone());
@@ -752,13 +755,13 @@ fn main() {
 
     // ── WebCodecs WebSocket server ──
     let codec_server =
-        match codec::spawn_codec_server(ws_port, state.codec.clone(), tls_config.clone()) {
+        match codec::spawn_codec_server(ws_port, state.codec().clone(), tls_config.clone()) {
             Ok(server) => {
                 eprintln!(
                     "  WebCodecs stream \u{2192}  {}://{}:{}",
                     if tls_enabled { "wss" } else { "ws" },
                     server::get_ip(),
-                    ws_port
+                    server.port()
                 );
                 Some(server)
             }
@@ -769,13 +772,7 @@ fn main() {
         };
 
     // ── HTTP server ──
-    let http_server = match server::spawn_http_server(state.clone(), tls_config) {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("  {}", e);
-            std::process::exit(1);
-        }
-    };
+    let http_server = server::spawn_http_server(state.clone(), tls_config)?;
 
     // ── Start ScreenCaptureKit capture ──
     let raw_tx_cb = raw_tx.clone();
@@ -787,7 +784,7 @@ fn main() {
         out_h,
         cli.fps,
         move |sample: CMSampleBuffer, _type: SCStreamOutputType| {
-            let seq = state_cb.frame_count.fetch_add(1, Ordering::Relaxed);
+            let seq = state_cb.next_frame_seq();
             if raw_tx_cb
                 .send(RawFrame {
                     sample,
@@ -797,7 +794,7 @@ fn main() {
                 .is_err()
             {
                 eprintln!("\n  Encoder thread disconnected — stopping capture");
-                state_cb.stop.store(true, Ordering::Relaxed);
+                state_cb.request_stop();
             }
         },
     );
@@ -812,6 +809,7 @@ fn main() {
         http_server,
         codec_server,
     );
+    Ok(())
 }
 
 #[cfg(test)]
