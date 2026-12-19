@@ -27,7 +27,8 @@ sha1 = "0.10"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "macros", "time"] }
-rustrtc = "0.3.146"
+# rustrtc has shipped API-breaking changes within 0.3.x patch releases.
+rustrtc = "=0.3.146"
 rustls = { version = "0.23", features = ["ring"] }
 qrcode = "0.14"
 ureq = "2"
