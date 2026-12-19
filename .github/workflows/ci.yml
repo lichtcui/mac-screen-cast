@@ -8,9 +8,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -19,27 +24,22 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      # Caches ~/.cargo and target, keyed on Cargo.lock/toolchain, and evicts
+      # stale artifacts automatically.
       - name: Cache cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+        uses: Swatinem/rust-cache@v2
 
       - name: Format check
         run: cargo fmt --all -- --check
 
       - name: Clippy (deny warnings)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Unit and integration tests
-        run: cargo test
+        run: cargo test --locked
 
       - name: Benchmark smoke test
-        run: cargo bench --bench packetization -- --test
+        run: cargo bench --locked --bench packetization -- --test
 
       - name: Shell syntax check
         run: bash -n docs/scripts/*.sh

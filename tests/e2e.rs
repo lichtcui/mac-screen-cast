@@ -2,13 +2,10 @@
 
 use std::process::Command;
 
-fn binary_path() -> std::path::PathBuf {
-    let mut dir = std::env::current_exe().unwrap();
-    dir.pop(); // remove test binary name (e.g. e2e-...)
-    if dir.ends_with("deps") {
-        dir.pop(); // target/debug/ or target/release/
-    }
-    dir.join("mac-screen-cast")
+// Let Cargo provide the built binary path: since Rust 1.100 test executables
+// no longer live in target/<profile>/deps/, so walking current_exe() is brittle.
+fn binary_path() -> &'static str {
+    env!("CARGO_BIN_EXE_mac-screen-cast")
 }
 
 #[test]
