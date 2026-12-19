@@ -316,6 +316,7 @@ Then open `http://localhost:8080/` on the phone. Adjust the ports if `--port`/`-
 | `--windows` | Comma-separated window IDs to stream in parallel (one process each) | |
 | `--json` | JSON output (use with `--list`) | |
 | `-h`, `--help` | Show help | |
+| `-V`, `--version` | Show version | |
 
 ### Examples
 
@@ -352,9 +353,9 @@ ScreenCaptureKit (persistent SCStream, or SCScreenshotManager polling fallback)
 
 - **Capture:** Starts with a persistent `SCStream` for lower overhead, probing the first frames for validity. If the stream fails, returns blank/nil pixel buffers, or produces no usable frame within 500ms, capture stops the stream and falls back to drift-compensated `SCScreenshotManager` polling. This keeps the fast path on supported windows while preserving macOS 26 native-app compatibility (e.g. Ghostty, Clash Verge).
 - **Encode:** The GPU-resident `IOSurface` is passed zero-copy to VideoToolbox. Encoded AVCC frame data and SPS/PPS parameter sets are stored in `bytes::Bytes`.
-- **Deliver (WebCodecs):** A WebSocket server on `port + 1` sends a binary config (width/height/fps, profile, `avcC` from SPS/PPS) and AVCC frame messages. The hub serializes each message once, gates new/slow clients on the next keyframe, and drops stale deltas for lagging clients. The browser decodes with hardware `VideoDecoder` and draws frames directly to a canvas, skipping SDP/ICE/DTLS/SRTP and WebRTC's jitter buffer. Used automatically on secure contexts (`localhost` or HTTPS via `--tls-cert`/`--tls-key` with a trusted certificate). When TLS is enabled, both the player HTTP server and WebSocket server use rustls (HTTPS + WSS); the player selects `wss://` automatically when loaded over `https://`.
+- **Deliver (WebCodecs):** A WebSocket server on `--ws-port` (default `port + 1`) sends a binary config (width/height/fps, profile, `avcC` from SPS/PPS) and AVCC frame messages. The hub serializes each message once, gates new/slow clients on the next keyframe, and drops stale deltas for lagging clients. The browser decodes with hardware `VideoDecoder` and draws frames directly to a canvas, skipping SDP/ICE/DTLS/SRTP and WebRTC's jitter buffer. Used automatically on secure contexts (`localhost` or HTTPS via `--tls-cert`/`--tls-key` with a trusted certificate). When TLS is enabled, both the player HTTP server and WebSocket server use rustls (HTTPS + WSS); the player selects `wss://` automatically when loaded over `https://`.
 - **Deliver (WebRTC fallback):** `FrameSamples` lazily packetizes SPS/PPS + AVCC NALs into rustrtc `MediaSample`s in one `send_many` call on the pipeline thread (no channel/sender task). Small NALs slice the original `Bytes` zero-copy; large FU-A fragments reuse a bounded buffer pool backed by `Bytes::from_owner`. `PeerConnection` is created lazily on the first `GET /offer`, and a page reload recreates the offer automatically.
-- **Parallel streaming:** `--windows a,b,...` launches one independent child process per window (each with its own capture, encoder, HTTP, WebCodecs, and WebRTC pipeline). Stream `i` uses HTTP `port + 2i` and WebCodecs `port + 2i + 1`. Children start sequentially and the parent waits for each stream's `/ready` endpoint before launching the next to avoid concurrent ScreenCaptureKit startup contention; Ctrl+C stops all streams.
+- **Parallel streaming:** `--windows a,b,...` launches one independent child process per window (each with its own capture, encoder, HTTP, WebCodecs, and WebRTC pipeline). Stream `i` uses HTTP `port + 2i` and WebCodecs `ws-base + 2i`, where `ws-base` is `--ws-port` (default `port + 1`, giving `port + 2i + 1`). Children start sequentially and the parent waits for each stream's `/ready` endpoint before launching the next to avoid concurrent ScreenCaptureKit startup contention; Ctrl+C stops all streams.
 - **Shutdown:** Ctrl+C stops capture, encoder, HTTP server (`tiny_http::Server::unblock()`), and WebCodecs listener cleanly.
 
 Encoded H.264 can be delivered over WebCodecs/WebSocket or [rustrtc](https://github.com/restsend/rustrtc) WebRTC.
@@ -366,7 +367,7 @@ The local server listens on `0.0.0.0:<port>` (default `8080`):
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/` | GET | HTML player page (title and FPS rendered once at startup) |
-| `/offer` | GET | SDP offer (`text/plain`), creating or refreshing the WebRTC session |
+| `/offer` | GET | SDP offer (`application/sdp`), creating or refreshing the WebRTC session |
 | `/signal` | POST | WebRTC answer + ICE candidates (`{"status":"ok"}`) |
 | `/latency` | GET | Current capture-to-send latency in milliseconds |
 | `/ready` | GET | `200 ok` after the first frame is processed, else `503 not ready` |
@@ -385,7 +386,7 @@ Detailed per-path measurements, microbenchmarks, and reproduction steps are in [
 - [bytes](https://crates.io/crates/bytes) — zero-copy AVCC/RTP payload slices and pooled FU-A ownership
 - [tiny_http](https://crates.io/crates/tiny_http) — local HTTP server for the player and signaling
 - [sha1](https://crates.io/crates/sha1) + [base64](https://crates.io/crates/base64) — WebSocket handshake accept key
-- [rustls](https://crates.io/crates/rustls) — optional built-in HTTPS/WSS (`--tls-cert`/`--tls-key`)
+- [rustls](https://crates.io/crates/rustls) — built-in HTTPS/WSS (enabled by `--tls-cert`/`--tls-key`)
 - [tokio](https://crates.io/crates/tokio) — async runtime for WebRTC peer/track handling
 - [clap](https://crates.io/crates/clap) + [qrcode](https://crates.io/crates/qrcode) — CLI parsing and terminal QR code
 

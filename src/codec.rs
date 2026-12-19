@@ -25,7 +25,7 @@ const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 //   Config (type 1): [u8 type][u32 width][u32 height][u32 fps][3 profile bytes][u32 avcc_len][avcc]
 //   Frame  (type 2): [u8 type][u8 flags (bit0=key)][u64 timestamp_us][u32 data_len][AVCC data]
 // All integers are big-endian. Keep these offsets in sync with player.html
-// (locked by tests/protocol.rs).
+// (locked by tests/ws_protocol.rs).
 
 const MSG_CONFIG: u8 = 1;
 const MSG_FRAME: u8 = 2;

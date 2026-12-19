@@ -10,9 +10,11 @@ localhost/HTTPS) or WebRTC fallback. macOS-only on `master`.
 - `cargo test -- --ignored` requires Screen Recording permission; all other tests do not
 - `bash -n docs/scripts/*.sh`
 
-CI (`.github/workflows/ci.yml`) runs these plus `cargo audit`. Lints live in
-`Cargo.toml` `[lints]` and `clippy.toml` — fix the code, do not add prose rules
-or weaken lint config for one-off violations.
+CI (`.github/workflows/ci.yml`) runs fmt, clippy, unit/integration tests, the
+benchmark smoke test, and shell syntax checks, plus a RustSec audit action
+(ignored tests are not run in CI). Lints live in `Cargo.toml` `[lints]` and
+`clippy.toml` — fix the code, do not add prose rules or weaken lint config for
+one-off violations.
 
 ## Non-obvious decisions (judgment calls / anti-jobs)
 
@@ -35,6 +37,9 @@ or weaken lint config for one-off violations.
 - **Errors/exit**: module boundaries use typed error enums; `main` returns
   `ExitCode`. Do not call `std::process::exit` in business code (clippy
   disallows it); the Ctrl+C handler's `force_exit()` is the documented exception.
+- **Encoder profile fallback**: `h264.rs` tries Constrained Baseline, then
+  Baseline, then the encoder default because Intel GPUs reject Constrained
+  Baseline for small windows; keep all three attempts.
 - **TLS**: `--tls-cert`/`--tls-key` must be supplied together; the server cert
   SAN must contain the Mac's LAN IP and the phone must trust the CA for a
   secure context. `insecure_client_config` is loopback readiness probing only.
@@ -45,7 +50,8 @@ or weaken lint config for one-off violations.
 - **HTML template**: `server::html` replaces `{{FPS}}`, `{{WS_PORT}}`, then
   `{{TITLE}}` (title escaped last); tests cover this ordering.
 - **Update check**: cache path is per-user (`MSC_VERSION_CACHE` overrides);
-  runs only when streaming, never on `--list`/`--help`.
+  spawned for streaming invocations (including `--windows` children) before
+  capture setup, never on `--list`/`--help`.
 - **Packaging**: `build.rs` adds the Swift rpath for crates.io installs (which
   do not carry `.cargo/config.toml`).
 
