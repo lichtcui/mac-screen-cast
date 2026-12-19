@@ -649,6 +649,7 @@ fn run_pipeline(
     drop(wr_cached);
 }
 
+#[allow(deprecated)] // ring backend is intentional; keep it until migrating crypto providers
 fn main() -> std::process::ExitCode {
     let _ =
         rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());

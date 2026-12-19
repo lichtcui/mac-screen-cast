@@ -116,6 +116,7 @@ fn parse_private_key(pem: &str) -> Result<PrivateKeyDer<'static>, String> {
 
 /// Load a PEM certificate chain and private key and build a rustls server config
 /// shared by the HTTPS and WSS listeners.
+#[allow(deprecated)] // ring backend is intentional; keep it until migrating crypto providers
 pub fn load_server_config(cert_path: &Path, key_path: &Path) -> Result<TlsConfig, TlsError> {
     let cert_pem = fs::read_to_string(cert_path).map_err(|e| TlsError::ReadCert {
         path: cert_path.display().to_string(),
@@ -145,6 +146,7 @@ pub fn load_server_config(cert_path: &Path, key_path: &Path) -> Result<TlsConfig
 
 /// Client config that accepts any certificate, used only for the parent
 /// process' loopback `/ready` probe against a child with a local self-signed cert.
+#[allow(deprecated)] // ring backend is intentional; keep it until migrating crypto providers
 pub fn insecure_client_config() -> Result<Arc<rustls::ClientConfig>, TlsError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider.clone())
