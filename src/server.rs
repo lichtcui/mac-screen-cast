@@ -1,11 +1,15 @@
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::process::Command;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use tiny_http::{Header, Response};
 
 use crate::state::{rw_read, rw_write, SharedState};
+use crate::tls::TlsConfig;
 
 /// A visible window.
 #[derive(Debug, serde::Serialize)]
@@ -30,7 +34,10 @@ for x in w { if let n = x[kCGWindowName as String] as? String, !n.isEmpty,
         Ok(o) => {
             if !o.status.success() {
                 let stderr = String::from_utf8_lossy(&o.stderr);
-                eprintln!("  Window listing failed: swift exited with error:\n{}", stderr.trim());
+                eprintln!(
+                    "  Window listing failed: swift exited with error:\n{}",
+                    stderr.trim()
+                );
                 return Vec::new();
             }
             o
@@ -40,10 +47,21 @@ for x in w { if let n = x[kCGWindowName as String] as? String, !n.isEmpty,
             return Vec::new();
         }
     };
-    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| {
-        let p: Vec<&str> = l.trim().split(" ||| ").collect();
-        if p.len() >= 3 { Some(Window { id: p[0].parse().ok()?, app: p[1].into(), title: p[2].into() }) } else { None }
-    }).collect()
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let p: Vec<&str> = l.trim().split(" ||| ").collect();
+            if p.len() >= 3 {
+                Some(Window {
+                    id: p[0].parse().ok()?,
+                    app: p[1].into(),
+                    title: p[2].into(),
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// List windows as JSON array.
@@ -121,7 +139,11 @@ pub fn get_ip() -> String {
 
     // Fallback: probe common interfaces directly (no shell wrapper needed)
     for iface in &["en0", "en1", "en2"] {
-        if let Ok(out) = Command::new("ipconfig").arg("getifaddr").arg(iface).output() {
+        if let Ok(out) = Command::new("ipconfig")
+            .arg("getifaddr")
+            .arg(iface)
+            .output()
+        {
             let ip = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !ip.is_empty() && ip.contains('.') {
                 return ip;
@@ -132,30 +154,29 @@ pub fn get_ip() -> String {
     String::from("127.0.0.1")
 }
 
-// ── Content-Type header helpers (hardcoded strings, parse cannot fail) ──
+// ── Content-Type helpers ──
 
-fn header_html() -> Header {
-    "Content-Type: text/html; charset=utf-8"
-        .parse()
-        .expect("valid Content-Type: text/html")
+#[derive(Clone, Copy)]
+enum ContentKind {
+    Html,
+    Sdp,
+    Json,
+    Text,
 }
 
-fn header_sdp() -> Header {
-    "Content-Type: application/sdp"
-        .parse()
-        .expect("valid Content-Type: application/sdp")
+impl ContentKind {
+    fn content_type(self) -> &'static str {
+        match self {
+            ContentKind::Html => "text/html; charset=utf-8",
+            ContentKind::Sdp => "application/sdp",
+            ContentKind::Json => "application/json",
+            ContentKind::Text => "text/plain",
+        }
+    }
 }
 
-fn header_json() -> Header {
-    "Content-Type: application/json"
-        .parse()
-        .expect("valid Content-Type: application/json")
-}
-
-fn header_text() -> Header {
-    "Content-Type: text/plain"
-        .parse()
-        .expect("valid Content-Type: text/plain")
+fn content_header(kind: ContentKind) -> Header {
+    Header::from_bytes("Content-Type", kind.content_type()).expect("static Content-Type header")
 }
 
 fn print_qr(url: &str) {
@@ -212,25 +233,106 @@ fn handle_signal(state: &SharedState, body: &str) -> bool {
     true
 }
 
+// ── Request routing shared by HTTP and HTTPS listeners ──
+
+fn handle_request(
+    state: &SharedState,
+    page: &[u8],
+    path: &str,
+    body: &str,
+) -> (u16, ContentKind, Vec<u8>) {
+    match path {
+        "/" => (200, ContentKind::Html, page.to_vec()),
+        "/offer" => {
+            let was_connected = state.wr_connected.swap(false, Ordering::Relaxed);
+            let missing = rw_read(&state.wr_handle).is_none();
+            if was_connected || missing {
+                let old = rw_write(&state.wr_handle).take();
+                if let Some(old) = old {
+                    old.close();
+                }
+                match state.install_webrtc() {
+                    Ok(()) if was_connected => {
+                        eprintln!("\n  WebRTC offer recreated for refresh")
+                    }
+                    Ok(()) => eprintln!("\n  WebRTC offer ready"),
+                    Err(e) => eprintln!("\n  WebRTC init failed: {}", e),
+                }
+            }
+            match rw_read(&state.wr_handle).as_ref() {
+                Some(wr) => (200, ContentKind::Sdp, wr.offer.clone().into_bytes()),
+                None => (
+                    503,
+                    ContentKind::Json,
+                    Vec::from("{\"error\":\"not ready\"}"),
+                ),
+            }
+        }
+        "/signal" => {
+            let ok = handle_signal(state, body);
+            let (status, body) = if ok {
+                (200, "{\"status\":\"ok\"}")
+            } else {
+                (500, "{\"error\":\"signal failed\"}")
+            };
+            (status, ContentKind::Json, body.as_bytes().to_vec())
+        }
+        "/latency" => {
+            let ms = state.latest_latency.load(Ordering::Relaxed);
+            (200, ContentKind::Text, format!("{}", ms).into_bytes())
+        }
+        "/ready" => {
+            if state.ready.load(Ordering::Acquire) {
+                (200, ContentKind::Text, Vec::from("ok"))
+            } else {
+                (503, ContentKind::Text, Vec::from("not ready"))
+            }
+        }
+        _ => (
+            404,
+            ContentKind::Json,
+            Vec::from("{\"error\":\"not found\"}"),
+        ),
+    }
+}
+
 // ── HTTP server thread ──
 
-/// Handle to the HTTP server thread.
+enum HttpShutdown {
+    Plain(Arc<tiny_http::Server>),
+    Tls(Arc<AtomicBool>),
+}
+
+/// Handle to the HTTP/HTTPS server thread.
 ///
-/// `stop()` unblocks `recv()` via tiny_http's `unblock()` and joins the thread,
-/// so shutdown does not wait for a polling timeout.
+/// `stop()` unblocks `recv()` for plain HTTP or signals the TLS accept loop,
+/// then joins the thread.
 pub struct HttpServer {
-    server: Arc<tiny_http::Server>,
+    shutdown: HttpShutdown,
     thread: thread::JoinHandle<()>,
 }
 
 impl HttpServer {
     pub fn stop(self) {
-        self.server.unblock();
+        match &self.shutdown {
+            HttpShutdown::Plain(server) => server.unblock(),
+            HttpShutdown::Tls(stop) => stop.store(true, Ordering::Release),
+        }
         let _ = self.thread.join();
     }
 }
 
-pub fn spawn_http_server(state: Arc<SharedState>) -> Result<HttpServer, String> {
+pub fn spawn_http_server(
+    state: Arc<SharedState>,
+    tls: Option<TlsConfig>,
+) -> Result<HttpServer, String> {
+    match tls {
+        Some(config) => spawn_https_server(state, config),
+        None => spawn_plain_http_server(state),
+    }
+}
+
+fn spawn_plain_http_server(state: Arc<SharedState>) -> Result<HttpServer, String> {
     let port = state.info.port;
     let server = tiny_http::Server::http(format!("0.0.0.0:{}", port))
         .map_err(|e| format!("Port {} in use: {}", port, e))?;
@@ -241,10 +343,6 @@ pub fn spawn_http_server(state: Arc<SharedState>) -> Result<HttpServer, String> 
 
     // Static page content: render/escape once instead of on every GET /.
     let page = html(state.info.fps, &state.info.window_name, state.info.ws_port).into_bytes();
-    let html_header = header_html();
-    let sdp_header = header_sdp();
-    let json_header = header_json();
-    let text_header = header_text();
 
     let server = Arc::new(server);
     let server_thread = server.clone();
@@ -256,70 +354,179 @@ pub fn spawn_http_server(state: Arc<SharedState>) -> Result<HttpServer, String> 
             Ok(req) => req,
             Err(_) => break,
         };
-        let path = req.url().split('?').next().unwrap_or("/");
-
-        let resp = match path {
-            "/" => Response::from_data(page.clone()).with_header(html_header.clone()),
-            "/offer" => {
-                let was_connected = state.wr_connected.swap(false, Ordering::Relaxed);
-                let missing = rw_read(&state.wr_handle).is_none();
-                if was_connected || missing {
-                    let old = rw_write(&state.wr_handle).take();
-                    if let Some(old) = old {
-                        old.close();
-                    }
-                    match state.install_webrtc() {
-                        Ok(()) if was_connected => {
-                            eprintln!("\n  WebRTC offer recreated for refresh")
-                        }
-                        Ok(()) => eprintln!("\n  WebRTC offer ready"),
-                        Err(e) => eprintln!("\n  WebRTC init failed: {}", e),
-                    }
-                }
-                match rw_read(&state.wr_handle).as_ref() {
-                    Some(wr) => {
-                        Response::from_data(wr.offer.clone().into_bytes()).with_header(sdp_header.clone())
-                    }
-                    None => Response::from_data(Vec::from("{\"error\":\"not ready\"}"))
-                        .with_status_code(503)
-                        .with_header(json_header.clone()),
-                }
+        let path = req.url().split('?').next().unwrap_or("/").to_string();
+        let body = if path == "/signal" {
+            let mut body = String::new();
+            if req.as_reader().read_to_string(&mut body).is_err() {
+                body.clear();
             }
-            "/signal" => {
-                let mut body = String::new();
-                let ok = req.as_reader().read_to_string(&mut body).is_ok()
-                    && handle_signal(&state, &body);
-                let (status, body) = if ok {
-                    (200, "{\"status\":\"ok\"}")
-                } else {
-                    (500, "{\"error\":\"signal failed\"}")
-                };
-                Response::from_data(body.as_bytes().to_vec())
-                    .with_status_code(status)
-                    .with_header(json_header.clone())
-            }
-            "/latency" => {
-                let ms = state.latest_latency.load(Ordering::Relaxed);
-                Response::from_data(format!("{}", ms).into_bytes())
-                    .with_header(text_header.clone())
-            }
-            "/ready" => {
-                if state.ready.load(Ordering::Acquire) {
-                    Response::from_data(Vec::from("ok")).with_header(text_header.clone())
-                } else {
-                    Response::from_data(Vec::from("not ready"))
-                        .with_status_code(503)
-                        .with_header(text_header.clone())
-                }
-            }
-            _ => Response::from_data(Vec::from("{\"error\":\"not found\"}"))
-                .with_status_code(404)
-                .with_header(json_header.clone()),
+            body
+        } else {
+            String::new()
         };
+        let (status, kind, data) = handle_request(&state, &page, &path, &body);
+        let resp = Response::from_data(data)
+            .with_status_code(status)
+            .with_header(content_header(kind));
         req.respond(resp).ok();
     });
 
-    Ok(HttpServer { server, thread })
+    Ok(HttpServer {
+        shutdown: HttpShutdown::Plain(server),
+        thread,
+    })
+}
+
+const HTTPS_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const HTTPS_ACCEPT_POLL: Duration = Duration::from_millis(10);
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+}
+
+/// Read one simple HTTP/1.x request from a (TLS) stream.
+/// Returns `(path_without_query, body)`.
+fn read_http_request<S: Read>(stream: &mut S) -> Option<(String, String)> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        if let Some(end) = find_header_end(&buf) {
+            break end;
+        }
+        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+            return None;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return None,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    };
+
+    let head = std::str::from_utf8(&buf[..header_end]).ok()?;
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let _method = parts.next()?;
+    let target = parts.next()?;
+    let path = target.split('?').next().unwrap_or("/").to_string();
+
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().ok()?;
+            }
+        }
+    }
+    if content_length > MAX_HTTP_BODY_BYTES {
+        return None;
+    }
+
+    let mut body = Vec::with_capacity(content_length);
+    body.extend_from_slice(&buf[header_end..]);
+    while body.len() < content_length {
+        match stream.read(&mut chunk) {
+            Ok(0) => return None,
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    body.truncate(content_length);
+    let body = String::from_utf8(body).ok()?;
+    Some((path, body))
+}
+
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "OK",
+    }
+}
+
+fn serve_https_connection(
+    stream: TcpStream,
+    tls: TlsConfig,
+    state: Arc<SharedState>,
+    page: Arc<Vec<u8>>,
+) {
+    // Accepted sockets inherit O_NONBLOCK from the listener on macOS.
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(HTTPS_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(HTTPS_IO_TIMEOUT));
+    let _ = stream.set_nodelay(true);
+    let Ok(conn) = rustls::ServerConnection::new(tls) else {
+        return;
+    };
+    let mut stream = rustls::StreamOwned::new(conn, stream);
+    let Some((path, body)) = read_http_request(&mut stream) else {
+        return;
+    };
+    let (status, kind, data) = handle_request(&state, &page, &path, &body);
+    let head = format!(
+        "HTTP/1.1 {} {}\r\n\
+         Content-Type: {}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\r\n",
+        status,
+        status_reason(status),
+        kind.content_type(),
+        data.len()
+    );
+    if stream.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    if stream.write_all(&data).is_err() {
+        return;
+    }
+    let _ = stream.flush();
+}
+
+fn spawn_https_server(state: Arc<SharedState>, tls: TlsConfig) -> Result<HttpServer, String> {
+    let port = state.info.port;
+    let listener =
+        TcpListener::bind(("0.0.0.0", port)).map_err(|e| format!("Port {} in use: {}", port, e))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("HTTPS listener setup failed: {}", e))?;
+    let ip = get_ip();
+    let url = format!("https://{}:{}", ip, port);
+    eprintln!("\n  WebRTC stream \u{2192}  {}", url);
+    print_qr(&url);
+
+    let page =
+        Arc::new(html(state.info.fps, &state.info.window_name, state.info.ws_port).into_bytes());
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+    let thread = thread::spawn(move || {
+        while !stop_thread.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let state = state.clone();
+                    let tls = tls.clone();
+                    let page = page.clone();
+                    thread::spawn(move || serve_https_connection(stream, tls, state, page));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(HTTPS_ACCEPT_POLL);
+                }
+                Err(_) => thread::sleep(HTTPS_ACCEPT_POLL),
+            }
+        }
+    });
+
+    Ok(HttpServer {
+        shutdown: HttpShutdown::Tls(stop),
+        thread,
+    })
 }
 
 #[cfg(test)]
@@ -385,6 +592,17 @@ mod tests {
     fn html_title_is_not_used_as_ws_port_placeholder() {
         let page = html(30, "{{WS_PORT}}", 8081);
         assert!(page.contains("<title>{{WS_PORT}}</title>"));
+    }
+
+    #[test]
+    fn http_request_parser_extracts_path_and_body() {
+        let req =
+            b"POST /signal?ignored=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}";
+        let mut cursor = std::io::Cursor::new(&req[..]);
+        assert_eq!(
+            read_http_request(&mut cursor),
+            Some(("/signal".into(), "{}".into()))
+        );
     }
 
     #[test]

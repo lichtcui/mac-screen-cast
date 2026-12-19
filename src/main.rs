@@ -2,11 +2,13 @@ mod capture;
 mod codec;
 mod server;
 mod state;
+mod tls;
 mod update_checker;
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -31,14 +33,18 @@ EXAMPLES:
   mac-screen-cast -w 12345 --width 720   Stream at 720p
   mac-screen-cast -w 12345 --fps 60      Stream at 60 fps
   mac-screen-cast --windows 123,456      Stream multiple windows in parallel
+  mac-screen-cast -w 12345 --tls-cert cert.pem --tls-key key.pem
+                                         Enable HTTPS + WSS for LAN WebCodecs
 
 HTTP API (at runtime):
   GET  /         HTML player page (WebCodecs if supported, else WebRTC)
   GET  /offer    WebRTC SDP offer
   POST /signal   WebRTC answer + ICE candidates (JSON body)
   GET  /latency  Current capture-to-send latency (ms)
+  GET  /ready    Stream readiness (200 after first frame)
 
-WebCodecs WebSocket: ws://<host>:<port+1> (override with --ws-port).
+WebCodecs WebSocket: ws(s)://<host>:<port+1> (override with --ws-port).
+TLS: --tls-cert and --tls-key enable HTTPS and wss:// on both ports.
 Parallel mode spawns one process per window; stream i uses HTTP port
 <port>+2i and WebCodecs port <ws-port>+2i.
 "
@@ -64,6 +70,14 @@ struct Cli {
     #[arg(long)]
     ws_port: Option<u16>,
 
+    /// TLS certificate chain PEM file; enables HTTPS + wss:// (requires --tls-key)
+    #[arg(long, value_name = "FILE")]
+    tls_cert: Option<PathBuf>,
+
+    /// TLS private key PEM file; requires --tls-cert
+    #[arg(long, value_name = "FILE")]
+    tls_key: Option<PathBuf>,
+
     /// Comma-separated window IDs to stream in parallel (one process per window)
     #[arg(long, value_delimiter = ',')]
     windows: Vec<u32>,
@@ -86,9 +100,12 @@ fn resolve_ws_port(http_port: u16, explicit: Option<u16>) -> Result<u16, String>
             ws, http_port
         )),
         Some(ws) => Ok(ws),
-        None => http_port
-            .checked_add(1)
-            .ok_or_else(|| format!("No free WebCodecs port after --port {}; pass --ws-port", http_port)),
+        None => http_port.checked_add(1).ok_or_else(|| {
+            format!(
+                "No free WebCodecs port after --port {}; pass --ws-port",
+                http_port
+            )
+        }),
     }
 }
 
@@ -126,6 +143,16 @@ fn multi_instance_ports(
     Ok(ports)
 }
 
+/// Validate that TLS certificate and key are supplied together.
+fn validate_tls_options(cert: Option<&Path>, key: Option<&Path>) -> Result<bool, String> {
+    match (cert, key) {
+        (None, None) => Ok(false),
+        (Some(_), None) => Err("--tls-cert requires --tls-key".into()),
+        (None, Some(_)) => Err("--tls-key requires --tls-cert".into()),
+        (Some(_), Some(_)) => Ok(true),
+    }
+}
+
 fn validate_multi_windows(cli: &Cli) -> Result<(), String> {
     if cli.window_id.is_some() {
         return Err("--windows cannot be combined with --window-id".into());
@@ -151,35 +178,69 @@ fn kill_children(children: &mut [Option<Child>]) {
     }
 }
 
+fn probe_ready(port: u16, tls_client: Option<&Arc<rustls::ClientConfig>>) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(tcp) = TcpStream::connect_timeout(&addr, Duration::from_millis(100)) else {
+        return false;
+    };
+    tcp.set_read_timeout(Some(Duration::from_millis(500))).ok();
+    tcp.set_write_timeout(Some(Duration::from_millis(500))).ok();
+    let request = b"GET /ready HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    let mut buf = [0u8; 128];
+    let n = if let Some(config) = tls_client {
+        let Ok(name) = rustls::pki_types::ServerName::try_from("localhost") else {
+            return false;
+        };
+        let Ok(conn) = rustls::ClientConnection::new(config.clone(), name) else {
+            return false;
+        };
+        let mut stream = rustls::StreamOwned::new(conn, tcp);
+        if stream.write_all(request).is_err() {
+            return false;
+        }
+        match stream.read(&mut buf) {
+            Ok(n) => n,
+            Err(_) => return false,
+        }
+    } else {
+        let mut stream = tcp;
+        if stream.write_all(request).is_err() {
+            return false;
+        }
+        match stream.read(&mut buf) {
+            Ok(n) => n,
+            Err(_) => return false,
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+}
+
 /// Wait until a child process has completed capture startup and processed a
 /// first frame (`/ready` returns 200). Starting children one-at-a-time without
 /// overlapping ScreenCaptureKit startup avoids a macOS 26
 /// `SCShareableContent::get` / `SCStream::start_capture` hang.
-fn wait_for_http_ready(port: u16, child: &mut Child, timeout: Duration) -> Result<(), String> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+fn wait_for_http_ready(
+    port: u16,
+    child: &mut Child,
+    timeout: Duration,
+    tls_client: Option<&Arc<rustls::ClientConfig>>,
+) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
-    let request = b"GET /ready HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Err(format!("exited before ready ({})", status)),
             Ok(None) => {}
             Err(e) => return Err(format!("wait failed: {}", e)),
         }
-        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(100)) {
-            stream.set_read_timeout(Some(Duration::from_millis(500))).ok();
-            stream.set_write_timeout(Some(Duration::from_millis(500))).ok();
-            if stream.write_all(request).is_ok() {
-                let mut buf = [0u8; 64];
-                if let Ok(n) = stream.read(&mut buf) {
-                    let head = String::from_utf8_lossy(&buf[..n]);
-                    if head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200") {
-                        return Ok(());
-                    }
-                }
-            }
+        if probe_ready(port, tls_client) {
+            return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err(format!("timed out waiting for port {} to become ready", port));
+            return Err(format!(
+                "timed out waiting for port {} to become ready",
+                port
+            ));
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -190,13 +251,25 @@ fn wait_for_http_ready(port: u16, child: &mut Child, timeout: Duration) -> Resul
 /// pipeline, so windows do not contend on a shared runtime or frame queue.
 fn run_multi(cli: &Cli) -> Result<(), String> {
     validate_multi_windows(cli)?;
+    let tls_enabled = validate_tls_options(cli.tls_cert.as_deref(), cli.tls_key.as_deref())?;
+    if tls_enabled {
+        let cert = cli.tls_cert.as_deref().expect("validated tls cert");
+        let key = cli.tls_key.as_deref().expect("validated tls key");
+        tls::load_server_config(cert, key)?;
+    }
     let base_ws = resolve_ws_port(cli.port, cli.ws_port)?;
     let ports = multi_instance_ports(cli.port, base_ws, cli.windows.len())?;
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("Cannot locate current executable: {}", e))?;
+    let exe =
+        std::env::current_exe().map_err(|e| format!("Cannot locate current executable: {}", e))?;
     let ip = server::get_ip();
+    let http_scheme = if tls_enabled { "https" } else { "http" };
+    let ws_scheme = if tls_enabled { "wss" } else { "ws" };
+    let tls_client = tls_enabled.then(tls::insecure_client_config);
 
-    eprintln!("  Starting {} parallel stream processes:", cli.windows.len());
+    eprintln!(
+        "  Starting {} parallel stream processes:",
+        cli.windows.len()
+    );
     let mut children: Vec<Option<Child>> = Vec::with_capacity(cli.windows.len());
     for (i, (&wid, &(http, ws))) in cli.windows.iter().zip(ports.iter()).enumerate() {
         let mut cmd = Command::new(&exe);
@@ -210,6 +283,12 @@ fn run_multi(cli: &Cli) -> Result<(), String> {
             .arg(http.to_string())
             .arg("--ws-port")
             .arg(ws.to_string());
+        if let Some(cert) = &cli.tls_cert {
+            cmd.arg("--tls-cert").arg(cert);
+        }
+        if let Some(key) = &cli.tls_key {
+            cmd.arg("--tls-key").arg(key);
+        }
         // Separate process group so terminal Ctrl+C reaches only the parent,
         // which forwards one SIGINT to each child for graceful shutdown.
         #[cfg(unix)]
@@ -220,23 +299,24 @@ fn run_multi(cli: &Cli) -> Result<(), String> {
         match cmd.spawn() {
             Ok(child) => {
                 eprintln!(
-                    "  [{}] window {} \u{2192} http://{}:{}  |  ws://{}:{}",
+                    "  [{}] window {} \u{2192} {}://{}:{}  |  {}://{}:{}",
                     i + 1,
                     wid,
+                    http_scheme,
                     ip,
                     http,
+                    ws_scheme,
                     ip,
                     ws
                 );
                 children.push(Some(child));
                 let child = children.last_mut().expect("just pushed");
                 if let Some(c) = child.as_mut() {
-                    if let Err(e) = wait_for_http_ready(http, c, Duration::from_secs(12)) {
+                    if let Err(e) =
+                        wait_for_http_ready(http, c, Duration::from_secs(12), tls_client.as_ref())
+                    {
                         kill_children(&mut children);
-                        return Err(format!(
-                            "Stream for window {} did not start: {}",
-                            wid, e
-                        ));
+                        return Err(format!("Stream for window {} did not start: {}", wid, e));
                     }
                 }
             }
@@ -511,8 +591,8 @@ fn run_pipeline(
 
                 if let Some(wr) = wr_cached.as_mut() {
                     if let Err(e) = wr.send_frame(frame) {
-                        let should_log = last_send_error_log
-                            .is_none_or(|t| t.elapsed() >= SEND_ERROR_THROTTLE);
+                        let should_log =
+                            last_send_error_log.is_none_or(|t| t.elapsed() >= SEND_ERROR_THROTTLE);
                         if should_log {
                             eprintln!("\n  WebRTC send error: {}", e);
                             last_send_error_log = Some(Instant::now());
@@ -566,9 +646,8 @@ fn run_pipeline(
 }
 
 fn main() {
-    let _ = rustls::crypto::CryptoProvider::install_default(
-        rustls::crypto::ring::default_provider(),
-    );
+    let _ =
+        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
 
     let cli = Cli::parse();
 
@@ -594,6 +673,26 @@ fn main() {
             std::process::exit(1);
         }
     };
+
+    let tls_config = match validate_tls_options(cli.tls_cert.as_deref(), cli.tls_key.as_deref()) {
+        Ok(false) => None,
+        Ok(true) => {
+            let cert = cli.tls_cert.as_deref().expect("validated tls cert");
+            let key = cli.tls_key.as_deref().expect("validated tls key");
+            match tls::load_server_config(cert, key) {
+                Ok(config) => Some(config),
+                Err(e) => {
+                    eprintln!("  {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("  {}", e);
+            std::process::exit(1);
+        }
+    };
+    let tls_enabled = tls_config.is_some();
 
     // Only check for updates when actually streaming — skip the network
     // check for --list/--help (high-frequency scripting paths).
@@ -625,8 +724,10 @@ fn main() {
 
     // ── Init H.264 encoder ──
     let encoder = Arc::new(
-        h264::VtEncoder::new(out_w, out_h, cli.fps)
-            .unwrap_or_else(|e| { eprintln!("Encoder init failed: {e}"); std::process::exit(1); }),
+        h264::VtEncoder::new(out_w, out_h, cli.fps).unwrap_or_else(|e| {
+            eprintln!("Encoder init failed: {e}");
+            std::process::exit(1);
+        }),
     );
 
     // ── Channels ──
@@ -650,23 +751,25 @@ fn main() {
     let encoder_thread = spawn_encoder_thread(encoder, frame_tx, raw_rx, state.clone());
 
     // ── WebCodecs WebSocket server ──
-    let codec_server = match codec::spawn_codec_server(ws_port, state.codec.clone()) {
-        Ok(server) => {
-            eprintln!(
-                "  WebCodecs stream \u{2192}  ws://{}:{}",
-                server::get_ip(),
-                ws_port
-            );
-            Some(server)
-        }
-        Err(e) => {
-            eprintln!("  WebCodecs disabled: {}", e);
-            None
-        }
-    };
+    let codec_server =
+        match codec::spawn_codec_server(ws_port, state.codec.clone(), tls_config.clone()) {
+            Ok(server) => {
+                eprintln!(
+                    "  WebCodecs stream \u{2192}  {}://{}:{}",
+                    if tls_enabled { "wss" } else { "ws" },
+                    server::get_ip(),
+                    ws_port
+                );
+                Some(server)
+            }
+            Err(e) => {
+                eprintln!("  WebCodecs disabled: {}", e);
+                None
+            }
+        };
 
     // ── HTTP server ──
-    let http_server = match server::spawn_http_server(state.clone()) {
+    let http_server = match server::spawn_http_server(state.clone(), tls_config) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("  {}", e);
@@ -746,7 +849,9 @@ mod tests {
             multi_instance_ports(8080, 8081, 2).unwrap(),
             vec![(8080, 8081), (8082, 8083)]
         );
-        assert!(multi_instance_ports(8080, 8081, 3).unwrap().contains(&(8084, 8085)));
+        assert!(multi_instance_ports(8080, 8081, 3)
+            .unwrap()
+            .contains(&(8084, 8085)));
         assert!(multi_instance_ports(65534, 65535, 2).is_err());
         assert!(multi_instance_ports(8080, 8082, 2).is_err());
     }
@@ -767,6 +872,16 @@ mod tests {
     }
 
     #[test]
+    fn tls_options_must_be_supplied_as_pair() {
+        let cert = Path::new("cert.pem");
+        let key = Path::new("key.pem");
+        assert_eq!(validate_tls_options(None, None), Ok(false));
+        assert_eq!(validate_tls_options(Some(cert), Some(key)), Ok(true));
+        assert!(validate_tls_options(Some(cert), None).is_err());
+        assert!(validate_tls_options(None, Some(key)).is_err());
+    }
+
+    #[test]
     fn multi_windows_rejects_conflicting_options() {
         let cli = <Cli as clap::Parser>::try_parse_from([
             "mac-screen-cast",
@@ -778,12 +893,8 @@ mod tests {
         .unwrap();
         assert!(validate_multi_windows(&cli).is_err());
 
-        let dup = <Cli as clap::Parser>::try_parse_from([
-            "mac-screen-cast",
-            "--windows",
-            "2,2",
-        ])
-        .unwrap();
+        let dup =
+            <Cli as clap::Parser>::try_parse_from(["mac-screen-cast", "--windows", "2,2"]).unwrap();
         assert!(validate_multi_windows(&dup).is_err());
     }
 }

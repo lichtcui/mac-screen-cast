@@ -12,6 +12,8 @@ use sha1::{Digest, Sha1};
 
 use mac_screen_cast::h264::{AvccNalRanges, H264Frame};
 
+use crate::tls::TlsConfig;
+
 const WS_MAGIC: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
 const CLIENT_QUEUE_CAPACITY: usize = 32;
@@ -346,7 +348,7 @@ fn websocket_accept(request: &str) -> Option<String> {
     None
 }
 
-fn read_handshake(stream: &mut TcpStream) -> Option<String> {
+fn read_handshake<S: Read>(stream: &mut S) -> Option<String> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
@@ -364,11 +366,16 @@ fn read_handshake(stream: &mut TcpStream) -> Option<String> {
     }
 }
 
-fn handle_client(mut stream: TcpStream, hub: Arc<CodecHub>) {
-    stream.set_read_timeout(Some(CLIENT_WRITE_TIMEOUT)).ok();
-    stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT)).ok();
-    stream.set_nodelay(true).ok();
+fn configure_tcp(stream: &TcpStream) -> std::io::Result<()> {
+    // Accepted sockets inherit O_NONBLOCK from the listener on macOS; the
+    // per-client thread uses blocking reads/writes with timeouts.
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(CLIENT_WRITE_TIMEOUT))?;
+    stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT))?;
+    stream.set_nodelay(true)
+}
 
+fn handle_client<S: Read + Write>(mut stream: S, hub: Arc<CodecHub>) {
     let Some(request) = read_handshake(&mut stream) else {
         return;
     };
@@ -383,19 +390,32 @@ fn handle_client(mut stream: TcpStream, hub: Arc<CodecHub>) {
          Sec-WebSocket-Accept: {}\r\n\r\n",
         accept
     );
-    if stream.write_all(response.as_bytes()).is_err() {
+    if stream.write_all(response.as_bytes()).is_err() || stream.flush().is_err() {
         return;
     }
-    stream.set_read_timeout(None).ok();
 
     let client = hub.register();
     while let Some(msg) = client.next_message() {
-        if stream.write_all(&msg).is_err() {
+        if stream.write_all(&msg).is_err() || stream.flush().is_err() {
             break;
         }
     }
     hub.unregister(&client);
     client.close();
+}
+
+fn serve_client_thread(stream: TcpStream, hub: Arc<CodecHub>, tls: Option<TlsConfig>) {
+    if configure_tcp(&stream).is_err() {
+        return;
+    }
+    if let Some(config) = tls {
+        match rustls::ServerConnection::new(config) {
+            Ok(conn) => handle_client(rustls::StreamOwned::new(conn, stream), hub),
+            Err(e) => eprintln!("\n  WebCodecs TLS handshake setup failed: {}", e),
+        }
+    } else {
+        handle_client(stream, hub);
+    }
 }
 
 pub struct CodecServer {
@@ -413,7 +433,13 @@ impl CodecServer {
 }
 
 /// Spawn the WebCodecs WebSocket server on `0.0.0.0:<port>`.
-pub fn spawn_codec_server(port: u16, hub: Arc<CodecHub>) -> Result<CodecServer, String> {
+///
+/// When `tls` is set, connections are accepted with TLS (`wss://`).
+pub fn spawn_codec_server(
+    port: u16,
+    hub: Arc<CodecHub>,
+    tls: Option<TlsConfig>,
+) -> Result<CodecServer, String> {
     let listener = TcpListener::bind(("0.0.0.0", port))
         .map_err(|e| format!("WebCodecs port {} in use: {}", port, e))?;
     listener
@@ -428,7 +454,8 @@ pub fn spawn_codec_server(port: u16, hub: Arc<CodecHub>) -> Result<CodecServer, 
             match listener.accept() {
                 Ok((stream, _)) => {
                     let hub = hub_thread.clone();
-                    thread::spawn(move || handle_client(stream, hub));
+                    let tls = tls.clone();
+                    thread::spawn(move || serve_client_thread(stream, hub, tls));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(ACCEPT_POLL_INTERVAL);
