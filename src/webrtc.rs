@@ -108,6 +108,7 @@ impl WebRtcHandle {
                     track,
                     RtpCodecParameters {
                         payload_type: 96,
+                        name: "H264".to_string(),
                         clock_rate: RTP_CLOCK_RATE,
                         channels: 0,
                     },
@@ -186,8 +187,8 @@ impl WebRtcHandle {
             .rtp_timestamp
             .fetch_add(self.rtp_ts_per_frame, Ordering::Relaxed);
         let samples = FrameSamples::new(frame, ts, &self.fua_pool);
-        self.rt
-            .block_on(self.source.send_many(samples))
+        self.source
+            .send_many(samples)
             .map_err(|e| format!("WebRTC send error: {}", e))
     }
 }

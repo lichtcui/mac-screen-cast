@@ -1,6 +1,6 @@
 [package]
 name = "mac-screen-cast"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Stream macOS screen to browser over LAN. Zero-copy ScreenCaptureKit, hardware H.264 encoding via VideoToolbox, ~10ms pipeline latency, ~3% CPU."
 license = "MIT"
@@ -28,7 +28,7 @@ sha1 = "0.10"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "macros", "time"] }
-rustrtc = "0.3"
+rustrtc = "0.3.146"
 rustls = { version = "0.23", features = ["ring"] }
 qrcode = "0.14"
 ureq = "2"
