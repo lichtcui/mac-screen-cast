@@ -10,12 +10,34 @@ Stream macOS screen to browser over LAN. Persistent ScreenCaptureKit `SCStream` 
 
 <img src="docs/demo.webp" alt="mac-screen-cast demo: CLI → browser streaming" width="100%">
 
-## Requirements
+## Performance
+
+Measured at 1280×772 @ 30fps with VideoToolbox hardware encoding on Apple Silicon (M-series):
+
+| Metric | Value |
+|--------|-------|
+| Pipeline latency (capture → send) | ~10ms typical, ~20ms at p95 (measured via `/latency`) |
+| CPU usage | ~3–4% of one core |
+| Memory | ~20 MB RSS (~24 MB when the WebRTC fallback is active) |
+| Frame rate | 30 fps target; ~23–24 fps on an active Chrome window (content-dependent) |
+
+Capture and encoding are hardware-accelerated (GPU capture → VideoToolbox encode), so CPU and memory usage stay very low.
+
+**Which mode is faster?**
+
+- On `localhost` or a trusted `https://` URL, the player uses **WebCodecs** automatically (status bar shows `WebCodecs`) — the fastest, lowest-latency path.
+- On plain `http://<Mac-LAN-IP>` or browsers without WebCodecs, it falls back to **WebRTC** (status bar shows `WebRTC`). It works everywhere on the LAN but adds a little latency.
+
+The latency above only covers the Mac side (capture → send). It does not include Wi-Fi/USB transfer, browser decoding, or display, so what you see on the phone is a bit higher.
+
+For detailed per-path measurements, microbenchmarks, and how to reproduce them, see [docs/performance.md](docs/performance.md).
+
+## Installation
+
+### Requirements
 
 - **macOS 14+ (Sonoma)** — ScreenCaptureKit + `SCScreenshotManager` availability
 - **Screen Recording permission** — required by macOS for screen capture
-
-## Installation
 
 ### From source (cargo)
 
@@ -31,13 +53,10 @@ Download the latest binary for your architecture from [GitHub Releases](https://
 # Download (auto-detect architecture)
 ARCH=$(uname -m | sed 's/arm64/aarch64/')
 curl -LO "https://github.com/lichtcui/mac-screen-cast/releases/latest/download/mac-screen-cast-${ARCH}-apple-darwin"
-
 # Remove quarantine attribute (Gatekeeper bypass)
 xattr -d com.apple.quarantine mac-screen-cast-*
-
 # Ad-hoc sign (bypass "Apple could not verify" warning)
 codesign --force -s - mac-screen-cast-*
-
 # Make executable
 chmod +x mac-screen-cast-*
 ./mac-screen-cast-*
@@ -58,7 +77,7 @@ mac-screen-cast -l
 
 Alternatively, grant manually in **System Settings > Privacy & Security > Screen Recording**.
 
-### Basic usage
+### Option A — HTTP: simpler setup, slightly slower (WebRTC)
 
 Just run it — a terminal picker will show all visible windows. Type a number and press Enter to start streaming:
 
@@ -66,15 +85,17 @@ Just run it — a terminal picker will show all visible windows. Type a number a
 mac-screen-cast
 ```
 
+Then open the printed URL (e.g. `http://192.168.1.100:8080`) in any browser on the same network. Plain LAN HTTP is not a secure context, so the player automatically uses the WebRTC fallback (the status bar shows **`WebRTC`**). No certificate setup is needed. Reloading the page recreates the WebRTC session, so refreshing works without restarting the broadcaster.
+
 Press **Ctrl+C** to stop streaming. A second Ctrl+C forces an immediate exit if the first doesn't respond.
 
-After selecting a window, open the printed URL (e.g. `http://192.168.1.100:8080`) in any browser on the same network. On `localhost` or **HTTPS** the player uses WebCodecs decoding over a WebSocket to a canvas; on plain LAN HTTP / browsers without WebCodecs it automatically falls back to WebRTC (`<video>`). Reloading the page recreates the WebRTC session if used, so refreshing or retrying works without restarting the broadcaster.
+> No TURN server is configured, so WebRTC streams only work within the local network. The HTTP/HTTPS and WebSocket/WSS servers have no authentication — use them only on trusted LANs.
 
-> No TURN server is configured, so WebRTC streams only work within the local network. The HTTP/HTTPS and WebSocket/WSS servers have no authentication — use them only on trusted LANs. WebCodecs requires a secure context, so use **HTTPS** (`--tls-cert`/`--tls-key`) or `localhost`; plain LAN HTTP uses the WebRTC fallback.
+### Option B — HTTPS: faster (WebCodecs), one-time CA setup on your phone
+
+On `localhost` or **HTTPS** the player uses WebCodecs decoding over a WebSocket straight to a canvas (the status bar shows **`WebCodecs`**), skipping the WebRTC handshake and jitter buffer for lower latency. For a phone over Wi-Fi, the phone must trust a local HTTPS certificate; merely dismissing a browser certificate warning does **not** activate WebCodecs.
 
 #### Phone WebCodecs over LAN HTTPS: full certificate setup
-
-On plain LAN HTTP phones use the WebRTC fallback. For the faster WebCodecs path over Wi-Fi, the phone must open an HTTPS URL whose certificate it trusts; merely dismissing a browser certificate warning does **not** make the page a secure context.
 
 End-to-end flow:
 
@@ -87,22 +108,47 @@ End-to-end flow:
 
 ##### 1. Create the CA and server certificate
 
-Find the Mac's LAN IP (`ipconfig getifaddr en0`) and use that exact IP in the certificate SAN. Generate the files once and keep them outside the repository (replace `192.168.1.100` below with your Mac's IP):
+The easiest way is to let an AI assistant that can run terminal commands on your Mac do it.
+
+**Recommended: paste this prompt into your AI assistant**
+
+```text
+Set up local HTTPS certificates for mac-screen-cast on this Mac.
+- Create "$HOME/Library/Application Support/mac-screen-cast/tls" with permissions 700.
+- Detect this Mac's current LAN IP (for example with `ipconfig getifaddr en0`); ask me only if none is found.
+- Create a local root CA `ca.key` + `ca.pem` in that directory: RSA 2048, SHA-256, 3650 days,
+  CN "mac-screen-cast Local CA", basicConstraints CA:TRUE,pathlen:0,
+  keyUsage keyCertSign,cRLSign, subjectKeyIdentifier hash.
+- Sign a server certificate `server.key` + `server.pem` with that CA: RSA 2048, SHA-256, 825 days,
+  CN=<LAN_IP>, SAN "IP:<LAN_IP>,IP:127.0.0.1,DNS:localhost", CA:FALSE,
+  keyUsage digitalSignature,keyEncipherment, extendedKeyUsage serverAuth.
+- Write `server.ext`, verify with `openssl verify -CAfile ca.pem server.pem`,
+  and `chmod 600 ca.key server.key`.
+- Copy the CA to `mac-screen-cast-ca.crt` (PEM) and `mac-screen-cast-ca.cer` (DER).
+- At the end, print the full path of the CA file I must transfer to my phone,
+  and the mac-screen-cast command using --tls-cert and --tls-key with these files.
+Do not print private key contents.
+```
+
+**CA file to put on your phone:** `~/Library/Application Support/mac-screen-cast/tls/mac-screen-cast-ca.crt` (or the same CA in DER format: `~/Library/Application Support/mac-screen-cast/tls/mac-screen-cast-ca.cer`). Do **not** transfer or install `server.pem` or `server.key` on the phone.
+
+<details>
+<summary>Manual certificate generation (without AI)</summary>
+
+Replace `192.168.1.100` with your Mac's LAN IP (`ipconfig getifaddr en0`). The server certificate SAN must contain the exact IP used in the phone URL.
 
 ```bash
 TLS_DIR="$HOME/Library/Application Support/mac-screen-cast/tls"
 mkdir -p "$TLS_DIR" && chmod 700 "$TLS_DIR"
 cd "$TLS_DIR"
-
-# Local root CA (10 years; only used to sign this Mac's TLS server certs)
+# Local root CA (10 years)
 openssl req -x509 -newkey rsa:2048 -sha256 -nodes \
   -keyout ca.key -out ca.pem -days 3650 \
   -subj "/CN=mac-screen-cast Local CA/O=mac-screen-cast" \
   -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
   -addext "keyUsage=critical,keyCertSign,cRLSign" \
   -addext "subjectKeyIdentifier=hash"
-
-# Server cert (825 days; SAN must contain the exact IP used in the phone URL)
+# Server cert (825 days)
 cat > server.ext <<'EOF'
 subjectAltName=IP:192.168.1.100,IP:127.0.0.1,DNS:localhost
 basicConstraints=critical,CA:FALSE
@@ -111,46 +157,43 @@ extendedKeyUsage=serverAuth
 subjectKeyIdentifier=hash
 authorityKeyIdentifier=keyid,issuer
 EOF
-
 openssl req -newkey rsa:2048 -sha256 -nodes \
   -keyout server.key -out server.csr -subj "/CN=192.168.1.100/O=mac-screen-cast"
 openssl x509 -req -sha256 -days 825 -in server.csr \
   -CA ca.pem -CAkey ca.key -CAcreateserial \
   -out server.pem -extfile server.ext
-
 openssl verify -CAfile ca.pem server.pem
-# Phone-installable copies of the CA (PEM .crt and DER .cer)
 cp ca.pem mac-screen-cast-ca.crt
 openssl x509 -in ca.pem -outform DER -out mac-screen-cast-ca.cer
 chmod 600 ca.key server.key
 ```
 
-The persistent directory then looks like:
+Files created in `~/Library/Application Support/mac-screen-cast/tls/`:
 
 ```text
-~/Library/Application Support/mac-screen-cast/tls/
-├── ca.key                  # private; never share (0600)
-├── ca.pem                  # local root CA
-├── mac-screen-cast-ca.crt # CA in PEM format, for the phone
-├── mac-screen-cast-ca.cer # CA in DER format, for the phone
-├── server.key             # private; never share (0600)
-├── server.pem             # server cert + SAN (given to the app)
-└── server.ext
+ca.key                  # CA private key; never share (0600)
+ca.pem                  # local root CA
+mac-screen-cast-ca.crt  # CA in PEM format, for the phone
+mac-screen-cast-ca.cer  # CA in DER format, for the phone
+server.key              # server private key; never share (0600)
+server.pem              # server cert + SAN (given to the app)
+server.ext
 ```
+
+</details>
 
 ##### 2. Transfer the CA to the phone
 
-Transfer `mac-screen-cast-ca.crt`, `mac-screen-cast-ca.cer`, or `mac-screen-cast-ca.pem` — **do not install `server.pem` on the phone** — using whichever method is available: USB file transfer, AirDrop, cloud drive, etc.
+Transfer the CA file to the phone: `~/Library/Application Support/mac-screen-cast/tls/mac-screen-cast-ca.crt` (or `mac-screen-cast-ca.cer`). Use USB file transfer, AirDrop, cloud drive, or any method you have. **Do not install `server.pem` on the phone.**
 
 For HarmonyOS 7 via `hdc` (bundled with DevEco Studio), push the CA into the phone's Download folder:
 
 ```bash
 HDC=/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc
 TLS_DIR="$HOME/Library/Application Support/mac-screen-cast/tls"
-
 "$HDC" list targets
-"$HDC" file send "$TLS_DIR/ca.pem" \
-  /storage/media/100/local/files/Docs/Download/mac-screen-cast-ca.pem
+"$HDC" file send "$TLS_DIR/mac-screen-cast-ca.crt" \
+  /storage/media/100/local/files/Docs/Download/mac-screen-cast-ca.crt
 "$HDC" file send "$TLS_DIR/mac-screen-cast-ca.cer" \
   /storage/media/100/local/files/Docs/Download/mac-screen-cast-ca.cer
 ```
@@ -163,7 +206,7 @@ If the download directory differs on your device, locate it in the phone's Files
   ```bash
   "$HDC" shell aa start -a MainAbility -b com.ohos.certmanager
   ```
-  Choose **Install from storage → CA certificate → Download**, select `mac-screen-cast-ca.pem` (or `.crt`/`.cer`), and complete the screen-lock/PIN prompt. Menu labels can vary: `设置 → 隐私和安全 → 高级 → 证书与凭据 → 从存储安装 → CA 证书`.
+  Choose **Install from storage → CA certificate → Download**, select `mac-screen-cast-ca.crt` (or `.cer`), and complete the screen-lock/PIN prompt. Menu labels can vary: `设置 → 隐私和安全 → 高级 → 证书与凭据 → 从存储安装 → CA 证书`.
   After installation, verify under **Trusted credentials → User** (受信任的凭据 → 用户) that **`mac-screen-cast Local CA`** is listed.
 - **Android (may vary by vendor):** Settings → Security → More security settings → Encryption & credentials → Install a certificate → CA certificate, choose `mac-screen-cast-ca.cer`/`.crt` (set a screen-lock PIN first if prompted).
 - **iOS:** install the profile, then enable full trust under Settings → General → About → Certificate Trust Settings.
@@ -196,11 +239,23 @@ On the phone: make sure it is on the same Wi-Fi/LAN, scan the QR code, and confi
 
 ##### 6. When the Mac's LAN IP changes
 
-The server certificate is tied to the SAN; if the router assigns a new IP, re-sign `server.pem` with the **same CA** (no phone CA reinstall needed), add the new IP to `server.ext`, and restart the app:
+The server certificate is tied to the SAN. If the router assigns a new IP, re-sign `server.pem` with the **same CA** (no phone CA reinstall needed), update `server.ext` with the new IP, and restart the app. Paste this prompt into your AI assistant:
+
+```text
+The Mac's LAN IP changed. In "$HOME/Library/Application Support/mac-screen-cast/tls",
+re-sign server.pem and server.key with the existing ca.pem/ca.key for this Mac's current LAN IP.
+Update server.ext so subjectAltName includes the new IP, 127.0.0.1, and localhost.
+Keep the existing CA, verify the new certificate, and print the new mac-screen-cast command.
+```
+
+Restart `mac-screen-cast` and scan the new QR code (with `--windows`, the parent prints each stream's URL/QR as children start).
+
+<details>
+<summary>Manual re-sign command (without AI)</summary>
 
 ```bash
 cd "$HOME/Library/Application Support/mac-screen-cast/tls"
-# Example: update server.ext SAN to include the new IP, e.g.
+# Update server.ext SAN to include the new IP, e.g.
 # subjectAltName=IP:192.168.1.100,IP:10.0.0.25,IP:127.0.0.1,DNS:localhost
 NEW_IP=10.0.0.25
 openssl req -newkey rsa:2048 -sha256 -nodes \
@@ -212,7 +267,7 @@ openssl verify -CAfile ca.pem server.pem
 chmod 600 server.key
 ```
 
-Restart `mac-screen-cast` and scan the new QR code (with `--windows`, the parent prints each stream's URL/QR as children start).
+</details>
 
 Safety and renewal notes:
 
@@ -242,6 +297,10 @@ HDC=/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/
 
 Then open `http://localhost:8080/` on the phone. Adjust the ports if `--port`/`--ws-port` differ. The status bar should show `WebCodecs`.
 
+---
+
+## More details
+
 ### Options
 
 | Flag | Description | Default |
@@ -263,32 +322,25 @@ Then open `http://localhost:8080/` on the phone. Adjust the ports if `--port`/`-
 ```bash
 # Interactive: pick from a list
 mac-screen-cast
-
 # List windows (find window IDs)
 mac-screen-cast -l
-
 # List windows as JSON (for scripting)
 mac-screen-cast -l --json
-
 # Stream a specific window
 mac-screen-cast -w 12345
-
 # 720p at 60 fps
 mac-screen-cast -w 12345 --width 1280 --fps 60
-
 # Custom port
 mac-screen-cast -w 12345 --port 9090
-
 # Stream with built-in HTTPS + WSS for low-latency WebCodecs on a phone
 TLS_DIR="$HOME/Library/Application Support/mac-screen-cast/tls"
 mac-screen-cast -w 12345 \
   --tls-cert "$TLS_DIR/server.pem" --tls-key "$TLS_DIR/server.key"
-
 # Stream two windows in parallel (ports 8080/8081 and 8082/8083)
 mac-screen-cast --windows 12345,67890 --fps 30
 ```
 
-## How it works
+### How it works
 
 ```
 ScreenCaptureKit (persistent SCStream, or SCScreenshotManager polling fallback)
@@ -307,7 +359,7 @@ ScreenCaptureKit (persistent SCStream, or SCScreenshotManager polling fallback)
 
 Encoded H.264 can be delivered over WebCodecs/WebSocket or [rustrtc](https://github.com/restsend/rustrtc) WebRTC.
 
-## HTTP API
+### HTTP API
 
 The local server listens on `0.0.0.0:<port>` (default `8080`):
 
@@ -321,115 +373,11 @@ The local server listens on `0.0.0.0:<port>` (default `8080`):
 
 The WebCodecs WebSocket server listens on `0.0.0.0:<ws-port>` (default `port + 1`) and is only connected to by the player on secure contexts. With `--tls-cert`/`--tls-key`, all HTTP endpoints are served over HTTPS and the WebCodecs endpoint uses WSS on the same ports.
 
-## Performance
+### Performance details
 
-There are two delivery paths. Capture, hardware encode, and packetization are shared on the Mac; the end-to-end latency difference comes from the browser transport/decode path.
+Detailed per-path measurements, microbenchmarks, and reproduction steps are in [docs/performance.md](docs/performance.md).
 
-### Path A — secure / faster: HTTPS + WSS → WebCodecs
-
-Activated on `localhost` or trusted `https://` (`--tls-cert`/`--tls-key`) when the browser supports `VideoDecoder`; the status bar shows `WebCodecs`. H.264 AVCC travels over WSS straight into hardware `VideoDecoder` → canvas, with no SDP/ICE/DTLS/SRTP handshake and no WebRTC jitter buffer.
-
-Measured on Apple Silicon (macOS 26, release build, 1280×772 @ 30fps target):
-
-| Metric | Value |
-|--------|-------|
-| Server-side pipeline (`/latency`) | Active Chrome window: median 10ms, p95 20ms (49 samples). Mostly-static window with built-in HTTPS/WSS: median 13ms, p95 15ms (49 samples) |
-| Built-in TLS cost | Same-window A/B: HTTPS median 13ms / p95 15ms vs plain HTTP median 13ms / p95 17ms — within noise, no measurable server-side regression |
-| CPU usage | ~4% of one core on an active window (~1% on a mostly-static window) |
-| Memory | ~20 MB RSS (HTTPS/WSS run: ~19.6 MB); no WebRTC handle allocated |
-| Frame rate | ~24 fps captured / ~23 fps sent median on an active Chrome window (target 30 fps; content-dependent) |
-| End-to-end | Faster/lower-latency path: skips WebRTC handshake and jitter buffer. `/latency` excludes Wi-Fi/USB, decode, and display; compare with the glass-to-glass test below |
-
-### Path B — fallback / slower: plain HTTP → WebRTC
-
-Used when the page is opened over plain LAN HTTP, the browser lacks WebCodecs, or WebCodecs initialization fails; the status bar shows `WebRTC`. The player creates a PeerConnection via `/offer` + `/signal`; H.264 goes through RTP/FU-A, DTLS/SRTP, and the browser's WebRTC jitter buffer into `<video>`.
-
-| Metric | Value |
-|--------|-------|
-| Server-side pipeline (`/latency`) | Shared capture/encode pipeline: active-window release run median 10ms, p95 20ms; mostly-static same-window plain A/B median 13ms, p95 17ms |
-| WebRTC handle cost | Initializing the handle kept median at 10ms (mean 10.1ms → 11.7ms) and raised RSS from ~20 MB to ~24 MB |
-| CPU usage | ~4% of one core; ~4.4% after the WebRTC handle is initialized |
-| Memory | ~24 MB RSS after WebRTC handle initialization (~4 MB more than Path A) |
-| Frame rate | Same capture/encode path: ~24/23 fps on an active Chrome window; native-app windows on capture fallback may be lower |
-| End-to-end | Slower than Path A because of SDP/ICE/DTLS/SRTP setup and the WebRTC receiver jitter buffer; no TURN server, so LAN-only |
-
-The pipeline is mostly GPU-accelerated: ScreenCaptureKit delivers GPU-resident buffers, VideoToolbox encodes on the media engine, and the CPU handles packetization with pooled FU-A buffers (typically well under 1ms per frame). Parallel `--windows` streams run in separate processes and scale independently until shared limits (hardware encoder sessions, capture bandwidth, network, memory) are reached.
-
-> `/latency` and the player's `…ms` status display measure only server-side capture → encode → publish/send time. They do **not** include USB/WLAN transfer, browser decode, or display latency, so compare the two delivery paths with a glass-to-glass test (below).
-
-### Measured benchmark results
-
-Criterion (`cargo bench --bench packetization`, release build, Apple Silicon):
-
-| Operation | Legacy path | Optimized path | Speedup |
-|-----------|-------------|----------------|---------|
-| Small NAL ≤ MTU (1 KB) | 159 ns (`packetize_nal`, including input `Vec` clone and per-packet allocations) | 19.4 ns (`packetize_nal_bytes_into`, reused output `Vec` + zero-copy `Bytes`) | **~8.2×** |
-| 50 KB FU-A NAL (42 fragments) | 7.59 µs (`packetize_nal`) | 3.20 µs (`packetize_nal_bytes_into`, single contiguous buffer + reused output) | **~2.4×** |
-| AVCC keyframe parse (SPS+PPS+IDR) | 256 ns (`avcc_nal_units`, allocating `Vec<Vec<u8>>`) | 19.9 ns (`AvccNalRanges`, zero-allocation ranges) | **~12.9×** |
-
-These are parsing/packetization microbenchmarks, not end-to-end latency. Production `FrameSamples` additionally avoids the intermediate `Vec<(Bytes, bool)>`/mpsc/Tokio sender task and feeds rustrtc directly; the remaining `RtpPacket` payload copy is inside rustrtc. In the release pipeline measurements above, median `/latency` was 10ms without a WebRTC handle; initializing one kept the median at 10ms (mean 10.1ms → 11.7ms) and raised RSS from ~20 MB to ~24 MB. The same-window TLS A/B test kept median `/latency` at 13ms (p95 15ms TLS vs 17ms plain HTTP). A two-window release test (Chrome 61 + Ghostty 2640, the latter on polling fallback) had both `/ready` endpoints return 200: `/latency` medians 5ms and 6ms (p95 14ms), ~3.9%/3.6% CPU and ~19.5 MB RSS per child process, and stopped cleanly in 0.31s. The 2.4–12.9× figures apply to the hot parsing/packetization step only; server-side frame latency is dominated by capture/encode scheduling, so end-to-end gains are primarily from the WebCodecs transport path rather than this CPU saving.
-
-### How to measure
-
-Build the release binary first; debug builds are CPU-heavy enough to skew frame rate and latency results:
-
-```bash
-cargo build --release
-```
-
-**1. Packetization / AVCC microbenchmarks**
-
-```bash
-cargo bench --bench packetization
-
-# quick smoke run without full statistical sampling
-cargo bench --bench packetization -- --test
-```
-
-Criterion benchmarks cover the legacy `Vec` packetizer, the optimized `packetize_nal_bytes_into` path (reusable output buffer, contiguous FU-A), and zero-allocation `AvccNalRanges` parsing. Run on an idle Mac and compare like-for-like hardware/power modes.
-
-**2. Server pipeline (capture → send)**
-
-```bash
-./target/release/mac-screen-cast -w <window-id> --fps 30 --width 1280 --port 8080
-```
-
-Watch the terminal's `cap: …fps  send: …fps  lat: …ms` line and poll `/latency`:
-
-```bash
-curl http://localhost:8080/latency
-```
-
-This measures capture, encode, queueing, WebCodecs publish, and WebRTC send overhead on the Mac; it is independent of which browser transport is used.
-
-**3. End-to-end WebCodecs vs WebRTC**
-
-Use the same phone, cast window, resolution/FPS, and network conditions:
-
-- **WebRTC fallback:** open `http://<Mac-LAN-IP>:8080/` (plain HTTP is an insecure context, so the player uses WebRTC; status bar shows `WebRTC`).
-- **WebCodecs over LAN HTTPS:** run with `--tls-cert`/`--tls-key` and a phone-trusted certificate containing the Mac's LAN IP, open `https://<Mac-LAN-IP>:8080/`, and confirm the status bar shows `WebCodecs`.
-- **WebCodecs over USB (no certificate):** reverse-forward the ports — Android: `adb reverse tcp:8080 tcp:8080` and `adb reverse tcp:8081 tcp:8081`; HarmonyOS: DevEco Studio's `hdc rport tcp:8080 tcp:8080` and `hdc rport tcp:8081 tcp:8081` — then open `http://localhost:8080/` and confirm the status bar shows `WebCodecs`.
-
-For true glass-to-glass latency, put a running millisecond timer in the captured window, point a slow-motion camera (or take repeated stills) at both the Mac screen and the phone screen, and compare the source clock with the phone display clock. Take 10+ samples per path and compare median/p95; display refresh and camera capture interval add a few milliseconds of measurement noise. For WebRTC receiver-side internals, `chrome://webrtc-internals` exposes `jitterBufferDelay`, `totalDecodeTime`, and `framesDecoded`; WebCodecs has no equivalent stats page, so use the timer test for a fair comparison.
-
-**4. Multi-window scaling**
-
-```bash
-./target/release/mac-screen-cast --windows 12345,67890 --fps 30 --width 1280 --port 8080
-```
-
-Stream 0 uses HTTP `8080` / WebSocket `8081`; stream 1 uses `8082` / `8083`. Verify readiness, sample latency, and inspect CPU/RSS:
-
-```bash
-curl http://localhost:8080/ready
-curl http://localhost:8082/ready
-for p in 8080 8082; do curl -s http://localhost:$p/latency; echo; done
-ps -o pid,%cpu,rss,command -p $(pgrep -f mac-screen-cast | paste -sd, -)
-```
-
-Compare each stream's `cap/send fps`, `/latency`, and aggregate process CPU/RSS as window count grows; per-stream fps should stay near target until hardware encoder sessions, capture bandwidth, network, or memory become the bottleneck.
-
-## Dependencies
+### Dependencies
 
 - [rustrtc](https://github.com/restsend/rustrtc) — pure Rust WebRTC
 - [screencapturekit-rs](https://github.com/doom-fish/screencapturekit-rs) — ScreenCaptureKit bindings
@@ -441,6 +389,6 @@ Compare each stream's `cap/send fps`, `/latency`, and aggregate process CPU/RSS 
 - [tokio](https://crates.io/crates/tokio) — async runtime for WebRTC peer/track handling
 - [clap](https://crates.io/crates/clap) + [qrcode](https://crates.io/crates/qrcode) — CLI parsing and terminal QR code
 
-## License
+### License
 
 MIT
