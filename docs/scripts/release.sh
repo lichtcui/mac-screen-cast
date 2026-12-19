@@ -339,11 +339,12 @@ dry_run_summary() {
 
 main() {
     pre_check
+    # Bump the version before building so binaries embed the release version.
+    step_version
     step_test
     step_audit
     step_build
     step_package
-    step_version
     step_commit
     step_push
     step_publish_cratesio

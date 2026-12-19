@@ -1,0 +1,9 @@
+# advisories that cannot be fixed without an upstream major bump:
+# both crates are pinned transitively by rustrtc 0.3.146 (the latest 0.3.x).
+[advisories]
+ignore = [
+    # h2 0.3.27 <- hyper 0.14 <- igd 0.12.1 <- rustrtc (UPnP only; fixed in h2 0.4.x)
+    "RUSTSEC-2026-0258",
+    # crypto-bigint 0.5.5 <- elliptic-curve 0.13 <- p256 0.13 <- rustrtc (fixed in 0.7.x)
+    "RUSTSEC-2026-0387",
+]
