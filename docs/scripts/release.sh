@@ -272,7 +272,7 @@ step_publish_cratesio() {
         skip "Fork mode: skipping cargo publish"
         return
     fi
-    cargo publish
+    cargo publish --registry crates-io
     ok "Published to crates.io"
 }
 

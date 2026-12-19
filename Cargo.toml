@@ -9,6 +9,7 @@ keywords = ["macos", "screen-capture", "webRTC", "h264", "videotoolbox"]
 categories = ["multimedia::video", "command-line-utilities"]
 include = [
     "/src",
+    "/docs/resources/player.html",
     "/resources",
     "/benches",
     "/Cargo.toml",
